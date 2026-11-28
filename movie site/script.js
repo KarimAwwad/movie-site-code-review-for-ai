@@ -3185,7 +3185,8 @@ function initPlayer(m) {
 // --- the library (8788) ---
 // One entry per file that exists on this machine for this title. The library also hands out its sidecar
 // subtitles as WebVTT, already converted, so nothing here has to parse SRT.
-// An episode asks the library's TV branch instead, with type=tv and the season/episode it wants.
+// An episode asks the library's TV branch instead, with type=tv and the season/episode it wants, and the same
+// type=tv has to ride on the file and stream URLs because that is what tells the library to use its SHOWS store.
 async function librarySources(id) {
     try {
         const qs = new URLSearchParams({tmdb: String(id)});
@@ -3198,6 +3199,7 @@ async function librarySources(id) {
         if (!r.ok) return [];
         const data = await r.json();
         const files = Array.isArray(data?.files) ? data.files : [];
+        const tvQs = playerMovie?.season ? '?type=tv' : '';
         return files.map(f => {
             const direct = f.kind === 'mp4';
             return {
@@ -3206,7 +3208,7 @@ async function librarySources(id) {
                 local: true,
                 kind: direct ? 'mp4' : 'hls',
                 // a browser-safe file is streamed as it is; anything else is remuxed by the library into fMP4 HLS
-                url: `${LIBRARY_API}${direct ? '/file/' : '/stream/'}${id}/${f.index}`,
+                url: `${LIBRARY_API}${direct ? '/file/' : '/stream/'}${id}/${f.index}${tvQs}`,
                 seconds: f.seconds || 0,
                 subtitles: (f.subtitles || []).map(s => ({label: s.label, lang: s.lang, url: s.url})),
                 meta: {height: f.height || null, tags: [], cam: false},
@@ -3582,7 +3584,7 @@ async function resolveStreams(preferIndex = 0, mode = 'auto') {
         problem = err.name === 'AbortError' ? 'The resolver timed out.' : 'Resolver unreachable.';
         console.warn('resolve:', err.message || err);
     } finally {
-        clearTimeout(cutoff);
+        clearTimeout(ctrl);
         if (resolveCtrl === ctrl) resolveCtrl = null;
     }
 
@@ -4963,7 +4965,7 @@ async function checkDiscordStatus(force = false) {
     try {
         const cached = JSON.parse(sessionStorage.getItem('ruin.discord') || 'null');
         if (!force && cached && Date.now() - cached.t < 60 * 1000) return show(cached.alive, cached.online);
-    } catch (e) { /* no storage: just ask again */ }
+        } catch (e) { /* no storage: just ask again */ }
     try {
         const res = await fetch(`https://discord.com/api/v10/invites/${encodeURIComponent(code)}?with_counts=true`);
         let alive = null, online = 0;
@@ -5133,8 +5135,7 @@ function selectEpisode(episodeNo, userPicked) {
         q.set('e', episodeNo);
         try {
             history.replaceState(null, '', `${location.pathname}?${q}`);          // a refresh or a shared link keeps the chosen episode
-        } catch (e) { /* some browsers refuse; harmless */
-        }
+        } catch (e) { /* some browsers refuse; harmless */ }
     }
 
     const still = stillUrl(ep.still_path, 'w780') || (seriesData.backdrop_path ? `https://image.tmdb.org/t/p/w780${seriesData.backdrop_path}` : '');
@@ -5238,7 +5239,7 @@ async function initSeries() {
             histEp = historyList.find(m => isSeries(m) && m.id === id)?.ep || null;
         }
         const wantS = q.has('s') ? Number(q.get('s')) : (histEp ? histEp.s : NaN);        // Number(null) would be 0 (the Specials)
-        const wantE = q.has('e') ? Number(q.get('e')) : (histEp ? histEp.e : NaN);
+        const wantE = q.has('e') ? Number(q.get('e')) : (histEp ? Number(q.get('e')) : NaN);
         const first = seriesSeasons.find(s => s.season_number === wantS) || seriesSeasons.find(s => s.season_number > 0) || seriesSeasons[0];
         await selectSeason(first.season_number, Number.isInteger(wantE) && wantE > 0 ? wantE : 1);
     } else {

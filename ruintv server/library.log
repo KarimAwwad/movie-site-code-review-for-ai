@@ -192,3 +192,10 @@
 12:25:12 library 1.4.0 on http://0.0.0.0:8788
 12:25:12 root D:\movies\library
 12:25:12 cache D:\movies\cache
+12:38:47 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+12:38:47 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+12:38:47 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+12:38:48 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+12:38:48 library 1.4.0 on http://0.0.0.0:8788
+12:38:48 root D:\movies\library
+12:38:48 cache D:\movies\cache

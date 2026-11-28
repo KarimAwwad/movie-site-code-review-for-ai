@@ -251,3 +251,12 @@
 12:25:13 staging D:\movies\staging
 12:25:13 watch depth 3
 12:25:13 watching D:\movies\staging
+12:38:49 grab 1.8.0 on http://0.0.0.0:8789 mode=fdm max_quality=1080p
+12:38:49 ffprobe D:\my development work\development tools\ffmpeg\bin\ffprobe.exe
+12:38:49 yt-dlp D:\my development work\development tools\yt-dlp\yt-dlp.exe (yt_fallback=True)
+12:38:49 tv enabled, season timeout 21600s
+12:38:49 runtime tolerance -10/+20 min, size tolerance ±5%, verify_audio_language=True, auto_delete_rejected=True
+12:38:49 library D:\movies\library
+12:38:49 staging D:\movies\staging
+12:38:49 watch depth 3
+12:38:49 watching D:\movies\staging
