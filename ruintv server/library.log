@@ -199,3 +199,80 @@
 12:38:48 library 1.4.0 on http://0.0.0.0:8788
 12:38:48 root D:\movies\library
 12:38:48 cache D:\movies\cache
+03:12:52 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+03:12:52 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+03:12:52 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+03:12:58 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+03:12:58 library 1.4.0 on http://0.0.0.0:8788
+03:12:58 root D:\movies\library
+03:12:58 cache D:\movies\cache
+23:55:24 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+23:55:24 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+23:55:24 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+23:55:32 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+23:55:32 library 1.4.0 on http://0.0.0.0:8788
+23:55:32 root D:\movies\library
+23:55:32 cache D:\movies\cache
+10:24:59 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+10:24:59 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+10:24:59 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+10:25:03 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+10:25:03 library 1.4.0 on http://0.0.0.0:8788
+10:25:03 root D:\movies\library
+10:25:03 cache D:\movies\cache
+08:50:31 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+08:50:31 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+08:50:31 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+08:50:40 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+08:50:41 library 1.4.0 on http://0.0.0.0:8788
+08:50:41 root D:\movies\library
+08:50:41 cache D:\movies\cache
+20:54:27 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+20:54:27 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+20:54:27 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+20:54:32 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+20:54:32 library 1.4.0 on http://0.0.0.0:8788
+20:54:32 root D:\movies\library
+20:54:32 cache D:\movies\cache
+04:03:12 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+04:03:12 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+04:03:12 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+04:03:17 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+04:03:17 library 1.4.0 on http://0.0.0.0:8788
+04:03:17 root D:\movies\library
+04:03:17 cache D:\movies\cache
+13:24:41 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+13:24:41 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+13:24:41 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+13:24:47 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+13:24:47 library 1.4.0 on http://0.0.0.0:8788
+13:24:47 root D:\movies\library
+13:24:47 cache D:\movies\cache
+03:32:06 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+03:32:06 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+03:32:06 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+03:32:14 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+03:32:14 library 1.4.0 on http://0.0.0.0:8788
+03:32:14 root D:\movies\library
+03:32:14 cache D:\movies\cache
+11:19:40 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+11:19:40 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+11:19:40 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+11:19:45 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+11:19:46 library 1.4.0 on http://0.0.0.0:8788
+11:19:46 root D:\movies\library
+11:19:46 cache D:\movies\cache
+01:00:15 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+01:00:15 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+01:00:15 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+01:00:21 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+01:00:21 library 1.4.0 on http://0.0.0.0:8788
+01:00:21 root D:\movies\library
+01:00:21 cache D:\movies\cache
+14:26:25 warning: no TMDB_KEY (env, .env or config.json) — only tagged files will match
+14:26:25 trick index: local only (no SUPABASE_URL/SUPABASE_KEY)
+14:26:25 drive pool: D:\my development work\unfinished and finished development projects\ruin-stream\gdrive_accounts.json
+14:26:31 scan: 8 film(s), 0 episode(s) in 0 show(s), 0 unmatched
+14:26:31 library 1.4.0 on http://0.0.0.0:8788
+14:26:31 root D:\movies\library
+14:26:31 cache D:\movies\cache
