@@ -6,11 +6,6 @@ Scans a folder, matches each video to a TMDB id, catalogs all embedded audio tra
 and serves it. Nothing here touches the live site; the site asks this daemon and falls
 back to providers when it has nothing.
 
-Films and series both live here. A film is any video file. An episode is any video file
-inside a show folder, and a show folder is one carrying a [tmdb-tv-123] tag (or, failing
-that, a folder under the library root holding Season dirs or SxxExx files, resolved with
-a TMDB series search). Episodes are found by S01E02 / 1x02 in the filename.
-
 Two serving paths:
 - a single-track browser-safe file (mp4/webm, h264/vp8/vp9/av1, aac/mp3/opus/vorbis, <=1 audio
     stream) is byte-streamed with HTTP Range, straight from disk
@@ -18,8 +13,8 @@ Two serving paths:
     in a cache folder with separate #EXT-X-MEDIA:TYPE=AUDIO renditions for every audio stream
 
 Matching, in order: a [tmdb-123] tag, an IMDb id (tt1234567), or a TMDB title+year search.
-Series use [tmdb-tv-123]. Whatever does not match is reported at /probe and can be fixed in
-library_overrides.json without renaming anything.
+Whatever does not match is reported at /probe and can be fixed in library_overrides.json
+without renaming anything.
 
 Seek-bar sprites share relay.py's cache: the Supabase trickplay table indexes cue sheets whose
 sheets live on the Drive pool (gdrive_accounts.json). A row hit is served with no build at all;
@@ -30,19 +25,17 @@ Supabase keys or the Drive accounts are absent, sprites stay purely local and no
 
 Endpoints:
     GET  /health
-    GET  /index.json?tmdb=<id>              files + audio_tracks for one film (what the site reads)
-    GET  /index.json?tmdb=<id>&type=tv      every episode of a show, with season/episode
-    GET  /index.json?tmdb=<id>&type=tv&s=&e just that episode
-    GET  /index.json                        the whole index
-    GET  /file/<tmdb>/<i>[?type=tv]         direct bytes, Range supported
-    GET  /stream/<tmdb>/<i>[?type=tv]       master playlist (builds on first request)
-    GET  /stream/<tmdb>/<i>/<name>          child playlist / segments / init
-    GET  /trick?id=<tmdb>&i=<n>[&type=tv]   seek-bar sprite job for a local file (start / poll)
-    GET  /trick/<tmdb>/thumbs.vtt           sprite cue sheet
-    GET  /trick/<tmdb>/<sheet>.webp         one sprite sheet
-    GET  /subs/<tmdb>/<i>/<si>.vtt[?type=tv] sidecar subtitle as WebVTT
-    GET  /probe                             what matched and what did not
-    GET|POST /scan                          rescan
+    GET  /index.json?tmdb=<id>      files + audio_tracks for one film (what the site reads)
+    GET  /index.json                the whole index
+    GET  /file/<tmdb>/<i>           direct bytes, Range supported
+    GET  /stream/<tmdb>/<i>         master playlist (builds on first request)
+    GET  /stream/<tmdb>/<i>/<name>  child playlist / segments / init
+    GET  /trick?id=<tmdb>&i=<n>     seek-bar sprite job for a local file (start / poll)
+    GET  /trick/<tmdb>/thumbs.vtt   sprite cue sheet
+    GET  /trick/<tmdb>/<sheet>.webp one sprite sheet
+    GET  /subs/<tmdb>/<i>/<si>.vtt  sidecar subtitle as WebVTT
+    GET  /probe                     what matched and what did not
+    GET|POST /scan                  rescan
 """
 
 from __future__ import annotations
@@ -63,7 +56,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.3.0"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ruin-library/" + VERSION
 
 VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".ts", ".m2ts", ".mpg", ".mpeg"}
@@ -74,14 +67,8 @@ DIRECT_ACODEC = {"aac", "mp3", "opus", "vorbis"}
 COPY_H264_PIX_FMTS = {"", "yuv420p", "yuvj420p"}
 
 TMDB_TAG = re.compile(r"[\[(]tmdb[-_ ]?(\d+)[\])]", re.I)
-SHOW_TAG = re.compile(r"[\[(]tmdb[-_ ]?tv[-_ ]?(\d+)[\])]", re.I)
 IMDB_TAG = re.compile(r"\b(tt\d{7,9})\b")
 YEAR_RE = re.compile(r"(19|20)\d{2}")
-# S01E02, S1.E2, s01 e02, 1x02 — the episode markers a release name actually uses
-EP_RE = re.compile(r"(?:^|[\s._\-\[(])s(\d{1,2})[\s._\-]?e(\d{1,3})(?:[\s._\-\])]|$)", re.I)
-EP_X_RE = re.compile(r"(?:^|[\s._\-\[(])(\d{1,2})x(\d{1,3})(?:[\s._\-\])]|$)", re.I)
-SEASON_DIR_RE = re.compile(r"^(?:season|series|s)[\s._\-]?(\d{1,2})$", re.I)
-IGNORED_DIRS = {"$RECYCLE.BIN", "System Volume Information", "@eaDir"}
 
 JUNK = re.compile(
     r"\b(1080p|720p|2160p|480p|4k|bluray|blu-?ray|web-?dl|webrip|web|hdtv|brrip|bdrip|dvdrip|remux|"
@@ -187,7 +174,7 @@ REGIONAL_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
 ]
 
 GENERIC_STREAM_TITLES = re.compile(
-    r"^(sound\s*handler|gpac\s+iso\s+audio\s+handler|iso\s*media.*|stereo|mono|surround(\s*5\.1|\s*7\.1)?|"
+    r"^(sound\s*handler|gpac\s+iso\s+audio\s+handler|iso\s+media.*|stereo|mono|surround(\s*5\.1|\s*7\.1)?|"
     r"audio(\s*\d+)?|track\s*\d+|default|main|aac|ac3|eac3|dts)$",
     re.I,
 )
@@ -221,8 +208,7 @@ CACHE = Path("library_cache")
 OVERRIDES_PATH = Path("library_overrides.json")
 INDEX_PATH = Path("library.json")
 
-LIB: dict[str, list[dict]] = {}                      # film tmdb id -> files
-SHOWS: dict[str, list[dict]] = {}                    # show tmdb id -> episodes, ordered
+LIB: dict[str, list[dict]] = {}
 UNMATCHED: list[dict] = []
 OVERRIDES: dict[str, int] = {}
 LIB_LOCK = threading.Lock()
@@ -310,7 +296,6 @@ def find_ffmpeg() -> tuple[str, str]:
 def clean_title(name: str) -> str:
     stem = Path(name).stem
     stem = TMDB_TAG.sub(" ", stem)
-    stem = SHOW_TAG.sub(" ", stem)
     stem = IMDB_TAG.sub(" ", stem)
     stem = re.sub(r"[._]+", " ", stem)
     stem = JUNK.sub(" ", stem)
@@ -323,53 +308,9 @@ def year_of(name: str) -> str:
     return m.group(0) if m else ""
 
 
-def episode_of(name: str) -> tuple[int, int] | None:
-    """(season, episode) from S01E02 or 1x02, or None."""
-    for rx in (EP_RE, EP_X_RE):
-        m = rx.search(Path(name).stem)
-        if m:
-            try:
-                return int(m.group(1)), int(m.group(2))
-            except (TypeError, ValueError):
-                continue
-    return None
-
-
-def rel_key(path: Path) -> str:
-    try:
-        return str(path.relative_to(ROOT)).replace("\\", "/")
-    except ValueError:
-        return path.name
-
-
-def tmdb_search(endpoint: str, title: str, year: str) -> int | None:
-    """Strict title (+ exact year) search against a TMDB movie/tv endpoint."""
-    if not TMDB_KEY:
-        return None
-    if len(title) < 2:
-        return None
-    try:
-        q = urllib.parse.urlencode({"api_key": TMDB_KEY, "query": title, **( {"year": year} if year else {})})
-        data = http_json(f"https://api.themoviedb.org/3/search/{endpoint}?{q}")
-        hits = data.get("results") or []
-    except Exception as e:
-        log(f"search {endpoint} {title!r}: {e}")
-        return None
-    if not hits:
-        return None
-    first = hits[0]
-    date_field = "first_air_date" if endpoint == "tv" else "release_date"
-    name_field = "name" if endpoint == "tv" else "title"
-    if year and (first.get(date_field) or "")[:4] != year:
-        return None
-    if (first.get(name_field) or "").strip().lower() != title.lower():
-        return None
-    return int(first["id"])
-
-
 def match_file(path: Path) -> int | None:
     name = path.name
-    key = rel_key(path)
+    key = str(path.relative_to(ROOT)).replace("\\", "/")
     if key in OVERRIDES:
         return OVERRIDES[key]
 
@@ -390,34 +331,27 @@ def match_file(path: Path) -> int | None:
         except Exception as e:
             log(f"imdb lookup {m.group(1)}: {e}")
 
-    return tmdb_search("movie", clean_title(name), year_of(name))
-
-
-def looks_like_show(folder: Path) -> bool:
-    """A folder holding Season dirs or SxxExx files is a show, tagged or not."""
-    try:
-        for entry in folder.iterdir():
-            if entry.is_dir():
-                if SEASON_DIR_RE.match(entry.name):
-                    return True
-            elif entry.suffix.lower() in VIDEO_EXT and episode_of(entry.name):
-                return True
-    except OSError:
-        return False
-    return False
-
-
-def match_show(folder: Path) -> int | None:
-    """Show id for a folder: the [tmdb-tv-123] tag, an override, or a strict series search."""
-    m = SHOW_TAG.search(folder.name)
-    if m:
-        return int(m.group(1))
-    key = rel_key(folder)
-    if key in OVERRIDES:
-        return OVERRIDES[key]
-    if not looks_like_show(folder):
+    if not TMDB_KEY:
         return None
-    return tmdb_search("tv", clean_title(folder.name), year_of(folder.name))
+    title = clean_title(name)
+    if len(title) < 2:
+        return None
+    year = year_of(name)
+    try:
+        q = urllib.parse.urlencode({"api_key": TMDB_KEY, "query": title, **({"year": year} if year else {})})
+        data = http_json(f"https://api.themoviedb.org/3/search/movie?{q}")
+        hits = data.get("results") or []
+    except Exception as e:
+        log(f"search {title!r}: {e}")
+        return None
+    if not hits:
+        return None
+    first = hits[0]
+    if year and (first.get("release_date") or "")[:4] != year:
+        return None
+    if (first.get("title") or "").strip().lower() != title.lower():
+        return None
+    return int(first["id"])
 
 
 def _clean_stream_title(raw_title: str) -> str:
@@ -601,115 +535,46 @@ def _index_summary(lib: dict[str, list[dict]]) -> dict[str, list[dict]]:
     }
 
 
-def _show_summary(shows: dict[str, list[dict]]) -> dict[str, list[dict]]:
-    return {
-        k: [
-            {
-                "file": str(e["path"].relative_to(ROOT)),
-                "season": e["season"],
-                "episode": e["episode"],
-            }
-            for e in v
-        ]
-        for k, v in shows.items()
-    }
-
-
-def _entry_for(path: Path) -> dict | None:
-    """Probe one file into a catalog entry, or None when it cannot be read."""
-    direct, height, seconds, audio_tracks, can_copy_h264 = probe_details(path)
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    return {
-        "path": path,
-        "direct": direct,
-        "height": height,
-        "seconds": seconds,
-        "audio_tracks": audio_tracks,
-        "can_copy_h264": can_copy_h264,
-        "subs": sidecar_subs(path),
-        "mtime": stat.st_mtime,
-        "size": stat.st_size,
-    }
-
-
 def scan() -> None:
     global UNMATCHED
     if not ROOT.exists():
         log(f"root missing: {ROOT}")
         return
     lib: dict[str, list[dict]] = {}
-    shows: dict[str, list[dict]] = {}
     unmatched: list[dict] = []
-    try:
-        cache_resolved = CACHE.resolve()
-    except OSError:
-        cache_resolved = CACHE
-
-    # show context is inherited down the tree, so a Season folder needs no tag of its own
-    context: dict[Path, int | None] = {ROOT: None}
-
-    for dirpath, dirs, files in os.walk(ROOT):
-        here = Path(dirpath)
+    for path in sorted(ROOT.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in VIDEO_EXT:
+            continue
+        if CACHE.resolve() in path.resolve().parents:
+            continue
+        tmdb = match_file(path)
+        if not tmdb:
+            unmatched.append({"file": str(path.relative_to(ROOT)), "title": clean_title(path.name)})
+            continue
+        direct, height, seconds, audio_tracks, can_copy_h264 = probe_details(path)
         try:
-            if here.resolve() == cache_resolved:
-                dirs[:] = []
-                continue
+            stat = path.stat()
         except OSError:
-            pass
-        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
-
-        inherited = context.get(here.parent, None)
-        own = match_show(here)
-        show_id = own if own is not None else inherited
-        context[here] = show_id
-        if own is not None:
-            log(f"show {own}: {here.name}")
-
-        for f in sorted(files):
-            path = here / f
-            if path.suffix.lower() not in VIDEO_EXT:
-                continue
-            if show_id is not None:
-                ep = episode_of(f)
-                if not ep:
-                    unmatched.append({
-                        "file": rel_key(path),
-                        "title": clean_title(f),
-                        "why": f"in a show folder (tmdb {show_id}) but no SxxExx in the name",
-                    })
-                    continue
-                entry = _entry_for(path)
-                if entry is None:
-                    continue
-                entry["season"], entry["episode"] = ep
-                shows.setdefault(str(show_id), []).append(entry)
-                continue
-            tmdb = match_file(path)
-            if not tmdb:
-                unmatched.append({"file": rel_key(path), "title": clean_title(f), "why": "no match"})
-                continue
-            entry = _entry_for(path)
-            if entry is not None:
-                lib.setdefault(str(tmdb), []).append(entry)
-
-    for items in shows.values():
-        items.sort(key=lambda e: (e["season"], e["episode"], str(e["path"]).lower()))
-
+            continue
+        lib.setdefault(str(tmdb), []).append({
+            "path": path,
+            "direct": direct,
+            "height": height,
+            "seconds": seconds,
+            "audio_tracks": audio_tracks,
+            "can_copy_h264": can_copy_h264,
+            "subs": sidecar_subs(path),
+            "mtime": stat.st_mtime,
+            "size": stat.st_size,
+        })
     with LIB_LOCK:
         LIB.clear()
         LIB.update(lib)
-        SHOWS.clear()
-        SHOWS.update(shows)
         UNMATCHED = unmatched
-    films = sum(len(v) for v in lib.values())
-    episodes = sum(len(v) for v in shows.values())
-    log(f"scan: {films} film(s), {episodes} episode(s) in {len(shows)} show(s), {len(unmatched)} unmatched")
+    total = sum(len(v) for v in lib.values())
+    log(f"scan: {total} file(s) matched, {len(unmatched)} unmatched")
     try:
-        INDEX_PATH.write_text(json.dumps(
-            {"films": _index_summary(lib), "shows": _show_summary(shows)}, indent=1), encoding="utf-8")
+        INDEX_PATH.write_text(json.dumps(_index_summary(lib), indent=1), encoding="utf-8")
     except OSError:
         pass
 
@@ -733,15 +598,14 @@ def forget(path: Path) -> None:
     """Drop an entry whose file has gone, so the site stops offering it."""
     removed = False
     with LIB_LOCK:
-        for store in (LIB, SHOWS):
-            for tmdb, items in list(store.items()):
-                kept = [e for e in items if e["path"] != path]
-                if len(kept) != len(items):
-                    removed = True
-                    if kept:
-                        store[tmdb] = kept
-                    else:
-                        store.pop(tmdb, None)
+        for tmdb, items in list(LIB.items()):
+            kept = [e for e in items if e["path"] != path]
+            if len(kept) != len(items):
+                removed = True
+                if kept:
+                    LIB[tmdb] = kept
+                else:
+                    LIB.pop(tmdb, None)
     if removed:
         log(f"file gone, dropped from the index: {path.name}")
         scan_soon()
@@ -1410,9 +1274,8 @@ code{color:#8a7d55;font-size:12px}
 <p class="m">__COUNT__ file(s) matched, __BAD__ unmatched. Nothing is served from the unmatched list.</p>
 __BODY__
 <h2>fix a bad match</h2>
-<p class="m">Add an entry to <code>library_overrides.json</code> keyed by the file path (or by a show folder), then POST /scan:</p>
-<p><code>{"Some Movie 2024.mkv": 12345}</code></p>
-<p><code>{"Some Show (2019) [tmdb-tv-1399]": 1399}</code></p>"""
+<p class="m">Add an entry to <code>library_overrides.json</code> keyed by the file path, then POST /scan:</p>
+<p><code>{"Some Movie 2024.mkv": 12345}</code></p>"""
 
 
 def rewrite_master_uris(text: str, file_idx: str) -> str:
@@ -1464,11 +1327,9 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "127.0.0.1:8788").split("/")[0]
         return "http://" + host
 
-    def _lookup(self, tmdb: str, index: str, is_tv: bool = False):
-        """(all items for this id, the one at index). Films and shows share the id space, so the store is explicit."""
-        store = SHOWS if is_tv else LIB
+    def _lookup(self, tmdb: str, index: str):
         with LIB_LOCK:
-            items = store.get(tmdb) or []
+            items = LIB.get(tmdb) or []
             if not items:
                 return None, None
             try:
@@ -1525,18 +1386,14 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         parts = [p for p in u.path.split("/") if p]
-        is_tv = (q.get("type") or [""])[0] == "tv"
 
         if u.path == "/health":
             with LIB_LOCK:
-                films = sum(len(v) for v in LIB.values())
-                episodes = sum(len(v) for v in SHOWS.values())
+                total = sum(len(v) for v in LIB.values())
             return self._send(200, json.dumps({
                 "ok": True,
                 "version": VERSION,
-                "files": films,
-                "episodes": episodes,
-                "shows": len(SHOWS),
+                "files": total,
                 "ffmpeg": bool(FFMPEG),
                 "multi_audio": True,
             }))
@@ -1549,9 +1406,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/probe":
             body = []
             with LIB_LOCK:
-                films = sum(len(v) for v in LIB.values())
+                total = sum(len(v) for v in LIB.values())
                 for tmdb, items in sorted(LIB.items(), key=lambda kv: int(kv[0])):
-                    body.append(f'<h2>film tmdb {tmdb}</h2><table>')
+                    body.append(f'<h2>tmdb {tmdb}</h2><table>')
                     for i, e in enumerate(items):
                         mode = "direct" if e["direct"] else "remux"
                         atracks = e.get("audio_tracks") or []
@@ -1565,22 +1422,13 @@ class Handler(BaseHTTPRequestHandler):
                             f'<td class="m">{mode} · {e["height"] or "?"}p · {ainfo} · {len(e["subs"])} sub(s)</td></tr>'
                         )
                     body.append("</table>")
-                for tmdb, items in sorted(SHOWS.items(), key=lambda kv: int(kv[0])):
-                    body.append(f'<h2 class="g">show tmdb {tmdb}</h2><table>')
-                    for e in items:
-                        body.append(
-                            f'<tr><td>{e["path"].name}</td>'
-                            f'<td class="m">S{e["season"]:02d}E{e["episode"]:02d} · {e["height"] or "?"}p · '
-                            f'{len(e.get("audio_tracks") or [])} audio · {len(e["subs"])} sub(s)</td></tr>'
-                        )
-                    body.append("</table>")
                 if UNMATCHED:
                     body.append('<h2 class="b">unmatched</h2><table>')
                     for e in UNMATCHED:
                         body.append(f'<tr><td class="b">{e["file"]}</td>'
-                                    f'<td class="m">{e.get("why", "")} — title read as “{e["title"]}”</td></tr>')
+                                    f'<td class="m">title read as “{e["title"]}”</td></tr>')
                     body.append("</table>")
-            html = PROBE_PAGE.replace("__COUNT__", str(films)).replace("__BAD__", str(len(UNMATCHED)))
+            html = PROBE_PAGE.replace("__COUNT__", str(total)).replace("__BAD__", str(len(UNMATCHED)))
             html = html.replace("__BODY__", "".join(body) or '<p class="m">nothing scanned yet</p>')
             return self._send(200, html, "text/html; charset=utf-8")
 
@@ -1588,32 +1436,6 @@ class Handler(BaseHTTPRequestHandler):
             base = self._base()
             if "tmdb" in q:
                 tmdb = (q["tmdb"] or [""])[0]
-                if is_tv:
-                    want_s = (q.get("s") or [""])[0]
-                    want_e = (q.get("e") or [""])[0]
-                    with LIB_LOCK:
-                        items = list(SHOWS.get(tmdb) or [])
-                    if want_s.isdigit() and want_e.isdigit():
-                        items = [e for e in items
-                                 if e["season"] == int(want_s) and e["episode"] == int(want_e)]
-                    files = [{
-                        "index": i,
-                        "season": e["season"],
-                        "episode": e["episode"],
-                        "direct": e["direct"],
-                        "kind": "mp4" if e["direct"] else "hls",
-                        "height": e["height"],
-                        "seconds": e["seconds"],
-                        "audio_tracks": list(e.get("audio_tracks") or []),
-                        "subtitles": [
-                            {"label": s["label"], "lang": s["lang"],
-                             "url": f"{base}/subs/{tmdb}/{i}/{si}.vtt?type=tv"}
-                            for si, s in enumerate(e["subs"])
-                        ],
-                    } for i, e in enumerate(items)]
-                    return self._send(200, json.dumps({
-                        "tmdb": tmdb, "type": "tv", "files": files,
-                    }))
                 with LIB_LOCK:
                     items = LIB.get(tmdb) or []
                     files = [{
@@ -1631,17 +1453,16 @@ class Handler(BaseHTTPRequestHandler):
                     } for i, e in enumerate(items)]
                 return self._send(200, json.dumps({"tmdb": tmdb, "files": files}))
             with LIB_LOCK:
-                return self._send(200, json.dumps(
-                    {"films": _index_summary(LIB), "shows": _show_summary(SHOWS)}, indent=1))
+                return self._send(200, json.dumps(_index_summary(LIB), indent=1))
 
         if len(parts) >= 3 and parts[0] == "file":
-            items, entry = self._lookup(parts[1], parts[2], is_tv)
+            items, entry = self._lookup(parts[1], parts[2])
             if not entry:
                 return self._send(404, json.dumps({"error": "no such file"}))
             return self._serve_file(entry["path"])
 
         if len(parts) >= 3 and parts[0] == "stream":
-            items, entry = self._lookup(parts[1], parts[2], is_tv)
+            items, entry = self._lookup(parts[1], parts[2])
             if not entry:
                 return self._send(404, json.dumps({"error": "no such file"}))
             if not entry["path"].exists():
@@ -1713,7 +1534,7 @@ class Handler(BaseHTTPRequestHandler):
             tmdb = (q.get("id") or [""])[0]
             if not tmdb.isdigit():
                 return self._send(400, json.dumps({"error": "bad id"}))
-            items, entry = self._lookup(tmdb, (q.get("i") or ["0"])[0], is_tv)
+            items, entry = self._lookup(tmdb, (q.get("i") or ["0"])[0])
             if not entry:
                 return self._send(404, json.dumps({"state": "failed", "error": "no such file"}))
             if not entry["path"].exists():
@@ -1731,7 +1552,7 @@ class Handler(BaseHTTPRequestHandler):
             }))
 
         if len(parts) >= 5 and parts[0] == "subs":
-            items, entry = self._lookup(parts[1], parts[2], is_tv)
+            items, entry = self._lookup(parts[1], parts[2])
             if not entry:
                 return self._send(404, json.dumps({"error": "no such file"}))
             try:

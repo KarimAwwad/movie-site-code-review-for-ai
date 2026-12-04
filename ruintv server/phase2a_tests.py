@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-phase2a_tests.py — Offline unit & HTTP handler test suite for library.py v1.4.0 (Phase 2A)
+phase2a_tests.py — Offline unit & HTTP handler test suite for library.py v1.3.0 (Phase 2A)
 
 Run:
     python phase2a_tests.py
@@ -192,7 +192,7 @@ class Phase2ATests(unittest.TestCase):
 
                 base = f"http://127.0.0.1:{port}"
                 health = json.loads(urllib.request.urlopen(f"{base}/health").read())
-                self.assertEqual(health["version"], "1.4.0")
+                self.assertEqual(health["version"], "1.3.0")
                 self.assertTrue(health["multi_audio"])
 
                 idx = json.loads(urllib.request.urlopen(f"{base}/index.json?tmdb=999999").read())

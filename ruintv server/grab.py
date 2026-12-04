@@ -4,39 +4,36 @@ grab.py — RUIN.TO acquisition daemon (port 8789)
 
 Resolves a TMDB id to a verified local library file:
 
-    <Title> (Year) [tmdb-<id>].mp4                    (film)
-    <Show> (Year) [tmdb-tv-<id>]/Season 01/<Show> - S01E02.mkv   (series)
+    <Title> (Year) [tmdb-<id>].mp4
 
-Films come from YTS and fall back to YouTube.
-
-A series is fetched one SEASON at a time, never one episode at a time. A pre-flight gate
-resolves every aired episode of that season first: if any single episode has no healthy
-source the whole season is refused before a byte is spent. Then the season is downloaded
-(a single pack when one exists, otherwise every episode's magnet handed over together),
-and the post-download gate is all-or-nothing: episode count must equal TMDB's, numbers
-must be contiguous from 1, and every file must probe inside the runtime band with the
-original audio present. One failure deletes the season and rejects it.
-
-Every grabbed file carries exactly one audio track. Auto-dubs are not collected.
+Acquisition sources:
+1. YTS torrents (primary) — verified pre-download (IMDb lock, <=max_quality ceiling,
+   min_seeds floor, uncut priority, MB/min floor) and post-download (ffprobe runtime,
+   widescreen resolution, original audio language, identity).
+2. YouTube via yt-dlp (fallback when YTS misses or ?yt=<url> is supplied) — uses
+   player_client=all to expose auto-dubs, filters out trailers/clips/reviews, enforces
+   runtime or yt_min_unknown_secs floor, prefers m3u8 streams (with automatic https
+   fallback) at <=max_quality + original audio + EVERY unique auto-dubbed / regional /
+   audio-description track, skips failed secondary dubs non-fatally, muxes all streams
+   into one MP4 with ISO 639-2 codes & regional titles, files into the library, and
+   deletes temporary staging files immediately.
 
 Client modes for torrents, set "client" in grab.json:
   aria2   Fully automatic. aria2 is handed a per-job folder and writes into it.
   fdm     Hands the magnet to Free Download Manager, which creates its own
           per-download subfolder under the staging root.
-  drop    Nothing is launched. The API returns the magnets; the watcher files
+  drop    Nothing is launched. The API returns the magnet; the watcher files
           whatever lands.
 
 Endpoints:
-    GET  /                             queue page
+    GET  /                     queue page
     GET  /health
-    GET  /queue                        jobs as JSON
-    GET  /dry?tmdb=<id>                resolve + gate a film without downloading (&yt=<url> optional)
-    GET  /dry?tmdb=<id>&type=tv&s=<n>  plan a season without downloading
-    POST /grab?tmdb=<id>               start a film job (&yt=<url> optional)
-    POST /grab?tmdb=<id>&type=tv&s=<n> start a season job
-    POST /cancel?id=<job>              cancel a job
-    POST /queue/approve?id=            file a needs_review candidate
-    POST /queue/reject?id=             delete a needs_review candidate
+    GET  /queue                jobs as JSON
+    GET  /dry?tmdb=<id>        resolve + gate a film without downloading (&yt=<url> optional)
+    POST /grab?tmdb=<id>       start a job (&yt=<url> optional)
+    POST /cancel?id=<job>      cancel a job
+    POST /queue/approve?id=    file a needs_review candidate
+    POST /queue/reject?id=     delete a needs_review candidate
 
     python grab.py --config grab.json
 """
@@ -60,15 +57,12 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.8.0"
+VERSION = "1.6.2"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 VIDEO_EXT = {".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".ts", ".m2ts"}
 QUALITY_RANK = {"2160p": 4, "1080p": 3, "720p": 2, "480p": 1}
 QUALITY_MAX_HEIGHT = {"2160p": 2160, "1080p": 1080, "720p": 720, "480p": 480}
-QUALITY_RE = re.compile(r"\b(2160p|1080p|720p|480p)\b", re.I)
 YTS_HOSTS = ("movies-api.accel.li", "yts.pw", "yts.gg", "yts.mx", "yts.lt", "yts.bz", "yts.rs", "yts.am")
-TORRENTIO_BASE = "https://torrentio.strem.fun"
-EZTV_BASE = "https://eztvx.to"
 TRACKERS = (
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.demonii.com:1337/announce",
@@ -80,10 +74,8 @@ TRACKERS = (
 )
 SKIP_TOKENS = ("sample", "trailer", "proof")
 IGNORED_DIRS = {".temp", "_review"}
-ACTIVE_STATES = {"resolving", "preflight", "downloading", "downloading_season", "verifying",
-                 "handed_off", "muxing", "filing", "moving", "needs_review"}
-DISK_RESERVED_STATES = {"resolving", "preflight", "downloading", "downloading_season",
-                        "verifying", "handed_off", "muxing", "filing", "moving"}
+ACTIVE_STATES = {"resolving", "downloading", "handed_off", "muxing", "moving", "needs_review"}
+DISK_RESERVED_STATES = {"resolving", "downloading", "handed_off", "muxing", "moving"}
 
 # words too common to prove anything on their own
 STOP_TOKENS = {
@@ -92,7 +84,6 @@ STOP_TOKENS = {
     "bdrip", "hdtv", "remux", "proper", "repack", "extended", "unrated",
     "uncut", "directors", "director", "cut", "1080p", "720p", "2160p", "480p",
     "full", "movie", "film", "official", "hd", "4k", "free", "watch", "online",
-    "eztv", "torrentio", "webdl", "dl", "hdtvrip", "sdr", "hdr",
 }
 # sequelling words that differ freely between TMDB and release names
 CONNECTORS = {"chapter", "part", "vol", "volume", "pt", "episode", "pt.", "one", "two", "three"}
@@ -128,7 +119,7 @@ YT_REJECT_PHRASES = (
 )
 YT_REJECT_WORDS = {"trailer", "teaser", "clip", "clips", "recap", "reaction", "review", "ost", "bloopers", "parody"}
 
-# ISO 639-1 (TMDB original_language) -> accepted ffprobe audio language tags
+# ISO 639-1 (TMDB original_language) -> ISO 639-1 + ISO 639-2/B/T (ffprobe stream tags)
 ISO1_TO_ISO2 = {
     "en": {"en", "eng"},
     "ja": {"ja", "jpn"},
@@ -170,17 +161,140 @@ ISO1_TO_ISO2 = {
     "mr": {"mr", "mar"},
 }
 
-# Deterministic ISO 639-2/B tag per language, so a re-run always writes the same
-# metadata instead of whatever order the ISO1_TO_ISO2 set happens to iterate in
-PREFERRED_ISO3 = {
-    "en": "eng", "ja": "jpn", "ko": "kor", "es": "spa", "fr": "fra", "de": "deu",
-    "it": "ita", "pt": "por", "ru": "rus", "zh": "zho", "cn": "zho", "hi": "hin",
-    "ar": "ara", "tr": "tur", "th": "tha", "vi": "vie", "id": "ind", "pl": "pol",
-    "nl": "nld", "sv": "swe", "da": "dan", "no": "nor", "fi": "fin", "ta": "tam",
-    "te": "tel", "ml": "mal", "fa": "fas", "he": "heb", "el": "ell", "cs": "ces",
-    "hu": "hun", "ro": "ron", "uk": "ukr", "bn": "ben", "ur": "urd", "ms": "msa",
-    "pa": "pan", "mr": "mar",
+# ISO-639-1 / ISO-639-2 -> (BCP-47 base tag, ISO 639-2/T tag, canonical English name)
+LANG_CATALOG: dict[str, tuple[str, str, str]] = {
+    "en": ("en", "eng", "English"),
+    "eng": ("en", "eng", "English"),
+    "fr": ("fr", "fra", "French"),
+    "fra": ("fr", "fra", "French"),
+    "fre": ("fr", "fra", "French"),
+    "es": ("es", "spa", "Spanish"),
+    "spa": ("es", "spa", "Spanish"),
+    "ar": ("ar", "ara", "Arabic"),
+    "ara": ("ar", "ara", "Arabic"),
+    "de": ("de", "deu", "German"),
+    "deu": ("de", "deu", "German"),
+    "ger": ("de", "deu", "German"),
+    "it": ("it", "ita", "Italian"),
+    "ita": ("it", "ita", "Italian"),
+    "ja": ("ja", "jpn", "Japanese"),
+    "jpn": ("ja", "jpn", "Japanese"),
+    "ko": ("ko", "kor", "Korean"),
+    "kor": ("ko", "kor", "Korean"),
+    "pt": ("pt", "por", "Portuguese"),
+    "por": ("pt", "por", "Portuguese"),
+    "ru": ("ru", "rus", "Russian"),
+    "rus": ("ru", "rus", "Russian"),
+    "hi": ("hi", "hin", "Hindi"),
+    "hin": ("hi", "hin", "Hindi"),
+    "zh": ("zh", "zho", "Chinese"),
+    "zho": ("zh", "zho", "Chinese"),
+    "chi": ("zh", "zho", "Chinese"),
+    "tr": ("tr", "tur", "Turkish"),
+    "tur": ("tr", "tur", "Turkish"),
+    "pl": ("pl", "pol", "Polish"),
+    "pol": ("pl", "pol", "Polish"),
+    "nl": ("nl", "nld", "Dutch"),
+    "nld": ("nl", "nld", "Dutch"),
+    "dut": ("nl", "nld", "Dutch"),
+    "sv": ("sv", "swe", "Swedish"),
+    "swe": ("sv", "swe", "Swedish"),
+    "no": ("no", "nor", "Norwegian"),
+    "nor": ("no", "nor", "Norwegian"),
+    "da": ("da", "dan", "Danish"),
+    "dan": ("da", "dan", "Danish"),
+    "fi": ("fi", "fin", "Finnish"),
+    "fin": ("fi", "fin", "Finnish"),
+    "el": ("el", "ell", "Greek"),
+    "ell": ("el", "ell", "Greek"),
+    "gre": ("el", "ell", "Greek"),
+    "he": ("he", "heb", "Hebrew"),
+    "heb": ("he", "heb", "Hebrew"),
+    "th": ("th", "tha", "Thai"),
+    "tha": ("th", "tha", "Thai"),
+    "vi": ("vi", "vie", "Vietnamese"),
+    "vie": ("vi", "vie", "Vietnamese"),
+    "id": ("id", "ind", "Indonesian"),
+    "ind": ("id", "ind", "Indonesian"),
+    "ms": ("ms", "msa", "Malay"),
+    "msa": ("ms", "msa", "Malay"),
+    "may": ("ms", "msa", "Malay"),
+    "uk": ("uk", "ukr", "Ukrainian"),
+    "ukr": ("uk", "ukr", "Ukrainian"),
+    "cs": ("cs", "ces", "Czech"),
+    "ces": ("cs", "ces", "Czech"),
+    "cze": ("cs", "ces", "Czech"),
+    "hu": ("hu", "hun", "Hungarian"),
+    "hun": ("hu", "hun", "Hungarian"),
+    "ro": ("ro", "ron", "Romanian"),
+    "ron": ("ro", "ron", "Romanian"),
+    "rum": ("ro", "ron", "Romanian"),
+    "ta": ("ta", "tam", "Tamil"),
+    "tam": ("ta", "tam", "Tamil"),
+    "te": ("te", "tel", "Telugu"),
+    "tel": ("te", "tel", "Telugu"),
+    "ml": ("ml", "mal", "Malayalam"),
+    "mal": ("ml", "mal", "Malayalam"),
+    "mr": ("mr", "mar", "Marathi"),
+    "mar": ("mr", "mar", "Marathi"),
+    "pa": ("pa", "pan", "Punjabi"),
+    "pan": ("pa", "pan", "Punjabi"),
+    "gu": ("gu", "guj", "Gujarati"),
+    "guj": ("gu", "guj", "Gujarati"),
+    "kn": ("kn", "kan", "Kannada"),
+    "kan": ("kn", "kan", "Kannada"),
+    "bn": ("bn", "ben", "Bengali"),
+    "ben": ("bn", "ben", "Bengali"),
+    "ur": ("ur", "urd", "Urdu"),
+    "urd": ("ur", "urd", "Urdu"),
+    "fa": ("fa", "fas", "Persian"),
+    "fas": ("fa", "fas", "Persian"),
+    "per": ("fa", "fas", "Persian"),
+    "ne": ("ne", "nep", "Nepali"),
+    "nep": ("ne", "nep", "Nepali"),
+    "si": ("si", "sin", "Sinhala"),
+    "sin": ("si", "sin", "Sinhala"),
+    "my": ("my", "mya", "Burmese"),
+    "mya": ("my", "mya", "Burmese"),
+    "km": ("km", "khm", "Khmer"),
+    "khm": ("km", "khm", "Khmer"),
+    "lo": ("lo", "lao", "Lao"),
+    "lao": ("lo", "lao", "Lao"),
+    "ka": ("ka", "kat", "Georgian"),
+    "kat": ("ka", "kat", "Georgian"),
+    "hy": ("hy", "hye", "Armenian"),
+    "hye": ("hy", "hye", "Armenian"),
+    "az": ("az", "aze", "Azerbaijani"),
+    "aze": ("az", "aze", "Azerbaijani"),
+    "kk": ("kk", "kaz", "Kazakh"),
+    "kaz": ("kk", "kaz", "Kazakh"),
+    "uz": ("uz", "uzb", "Uzbek"),
+    "uzb": ("uz", "uzb", "Uzbek"),
+    "sw": ("sw", "swa", "Swahili"),
+    "swa": ("sw", "swa", "Swahili"),
+    "am": ("am", "amh", "Amharic"),
+    "amh": ("am", "amh", "Amharic"),
+    "tl": ("tl", "tgl", "Tagalog"),
+    "tgl": ("tl", "tgl", "Tagalog"),
+    "fil": ("fil", "fil", "Filipino"),
+    "und": ("und", "und", "Unknown"),
 }
+
+REGIONAL_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
+    ("fr", re.compile(r"\b(fr[-_ ]?ca|fra[-_ ]?ca|canada|canadian|qu[eé]bec|vfq)\b", re.I), "fr-CA", "French (Canada)"),
+    ("fr", re.compile(r"\b(fr[-_ ]?fr|fra[-_ ]?fr|france|vff|truefrench|european)\b", re.I), "fr-FR",
+     "French (France)"),
+    ("es", re.compile(r"\b(es[-_ ]?(419|mx|la|ar|co|cl)|spa[-_ ]?419|latin(\s+america)?|latino|latam|mexico)\b", re.I),
+     "es-419", "Spanish (Latin America)"),
+    ("es", re.compile(r"\b(es[-_ ]?es|spa[-_ ]?es|spain|castilian|castellano|espa[nñ]a)\b", re.I), "es-ES",
+     "Spanish (Spain)"),
+    ("pt", re.compile(r"\b(pt[-_ ]?br|por[-_ ]?br|brazil|brasil|brazilian)\b", re.I), "pt-BR", "Portuguese (Brazil)"),
+    ("pt", re.compile(r"\b(pt[-_ ]?pt|por[-_ ]?pt|portugal|european)\b", re.I), "pt-PT", "Portuguese (Portugal)"),
+    ("en", re.compile(r"\b(en[-_ ]?gb|eng[-_ ]?gb|uk|british)\b", re.I), "en-GB", "English (UK)"),
+    ("en", re.compile(r"\b(en[-_ ]?us|eng[-_ ]?us|american)\b", re.I), "en-US", "English (US)"),
+    ("zh", re.compile(r"\b(zh[-_ ]?(hans|cn|sg)|simplified|mandarin)\b", re.I), "zh-Hans", "Chinese (Simplified)"),
+    ("zh", re.compile(r"\b(zh[-_ ]?(hant|tw|hk)|traditional|cantonese)\b", re.I), "zh-Hant", "Chinese (Traditional)"),
+]
 
 UNSPECIFIED_LANGS = {"", "und", "unk", "mul", "mis", "zxx"}
 FOREIGN_TAG_WORDS = {
@@ -204,16 +318,6 @@ MAX_MB_PER_MIN = 60.0
 
 YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 TMDB_TAG_RE = re.compile(r"\[tmdb-(\d+)\]", re.IGNORECASE)
-SHOW_TAG_RE = re.compile(r"\[tmdb-tv-(\d+)\]", re.IGNORECASE)
-EP_RE = re.compile(r"(?:^|[\s._\-\[(])s(\d{1,2})[\s._\-]?e(\d{1,3})(?:[\s._\-\])]|$)", re.I)
-EP_X_RE = re.compile(r"(?:^|[\s._\-\[(])(\d{1,2})x(\d{1,3})(?:[\s._\-\])]|$)", re.I)
-
-# season polling: how often the staging folder is checked, how many identical polls
-# count as "the download has stopped growing", and the overall ceiling
-SEASON_POLL_SEC = 10
-SEASON_STABLE_POLLS = 2
-
-DISK_REVIEW_FILE = "dev_review_disk_space.txt"
 
 DEFAULTS = {
     "host": "127.0.0.1",
@@ -221,10 +325,6 @@ DEFAULTS = {
     "port": 8789,
     "tmdb_key": "",
     "yts_hosts": list(YTS_HOSTS),
-    "torrentio_base": TORRENTIO_BASE,
-    "eztv_base": EZTV_BASE,
-    "tv_enabled": True,
-    "season_download_timeout_sec": 21600,
     "library_root": r"D:\movies\library",
     "staging_root": r"D:\movies\staging",
     "jobs_file": "",
@@ -333,16 +433,6 @@ def safe_name(s: str) -> str:
     return s[:120] or "untitled"
 
 
-def disk_review(note: str) -> None:
-    """Append a refusal to the operator's review file. Never raises."""
-    try:
-        p = Path(CFG.get("jobs_file") or ".").parent / DISK_REVIEW_FILE
-        with p.open("a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {note}\n")
-    except OSError as e:
-        log(f"disk review write failed: {e}")
-
-
 def jobs_state_path() -> Path | None:
     jf = (CFG.get("jobs_file") or "").strip()
     if jf:
@@ -384,12 +474,12 @@ def load_jobs() -> None:
                     continue
                 if item.get("state") == "moving":
                     item["state"] = "handed_off"
-                elif item.get("state") in ("resolving", "muxing", "preflight", "verifying", "filing"):
+                elif item.get("state") in ("resolving", "muxing"):
                     item["state"] = "failed"
                     item["error"] = f"interrupted during {item.get('state')}"
-                elif item.get("state") in ("downloading", "downloading_season"):
+                elif item.get("state") == "downloading" and item.get("source") == "youtube":
                     item["state"] = "failed"
-                    item["error"] = "interrupted during download"
+                    item["error"] = "interrupted during youtube download"
                 JOBS[item["id"]] = item
                 if item.get("state") == "needs_review" and item.get("candidate_path"):
                     with REVIEWED_LOCK:
@@ -415,29 +505,6 @@ def find_existing_in_library(tmdb_id: int) -> Path | None:
             if m and int(m.group(1)) == target:
                 return p
     return None
-
-
-def find_show_folder(tmdb_id: int) -> Path | None:
-    """The show folder carrying this id, if it is already on disk."""
-    lib = Path(CFG["library_root"])
-    if not lib.is_dir():
-        return None
-    want = f"[tmdb-tv-{int(tmdb_id)}]"
-    try:
-        for entry in lib.iterdir():
-            if entry.is_dir() and want in entry.name:
-                return entry
-    except OSError:
-        return None
-    return None
-
-
-def season_dir_for(tmdb_id: int, season: int) -> Path | None:
-    show = find_show_folder(tmdb_id)
-    if not show:
-        return None
-    target = show / f"Season {int(season):02d}"
-    return target if target.is_dir() else None
 
 
 def find_active_job(tmdb_id: int) -> dict | None:
@@ -581,18 +648,6 @@ def name_year(text: str) -> str:
     return m.group(0) if m else ""
 
 
-def episode_key(text: str) -> tuple[int, int] | None:
-    """(season, episode) from S01E02 or 1x02, or None."""
-    for rx in (EP_RE, EP_X_RE):
-        m = rx.search(text or "")
-        if m:
-            try:
-                return int(m.group(1)), int(m.group(2))
-            except (TypeError, ValueError):
-                continue
-    return None
-
-
 def identity_match(names: list[str], job: dict) -> str:
     """Return which source proved identity, or "" if none did."""
     keys = title_keys(job)
@@ -637,16 +692,6 @@ def expected_lang_codes(orig_lang: str) -> set[str]:
     return ISO1_TO_ISO2.get(code, {code})
 
 
-def iso3_for(lang: str) -> str:
-    """Deterministic ISO 639-2/B tag for an audio stream, for the ffprobe language check to see."""
-    base = (lang or "").strip().lower().split("-", 1)[0]
-    preferred = PREFERRED_ISO3.get(base)
-    if preferred:
-        return preferred
-    codes = sorted(c for c in expected_lang_codes(base) if len(c) == 3)
-    return codes[0] if codes else "und"
-
-
 def has_dub_marker(names: list[str], job: dict) -> bool:
     """True when release naming indicates a dub-only replacement (allows dual/multi audio)."""
     orig = (job.get("original_language") or "").strip().lower()
@@ -656,7 +701,7 @@ def has_dub_marker(names: list[str], job: dict) -> bool:
 
     joined = norm(" ".join(n for n in names if n))
     words = set(joined.split())
-    # Multi-audio / dual-audio releases keep the original track as track 0
+    # Multi-audio / dual-audio releases keep the original track intact for Phases 2-3
     if "dual" in words or "multi" in words:
         return False
     if ("dub" in words or "dubbed" in words) and "dub" not in title_words and "dubbed" not in title_words:
@@ -692,6 +737,35 @@ def audio_language_ok(audio_langs: list[str], job: dict, names: list[str]) -> bo
 def uncut_bonus(cand: dict) -> int:
     text = f"{cand.get('title', '')} {cand.get('torrent_name', '')}".lower()
     return 1 if any(m in text for m in UNCUT_MARKERS) else 0
+
+
+def classify_lang_and_region(raw_lang: str, note_or_title: str = "") -> tuple[str, str, str, bool]:
+    """Return (bcp47_lang, iso639_2_tag, display_label, is_audio_desc) preserving regional variants."""
+    cleaned_lang = (raw_lang or "und").strip().lower().replace("_", "-")
+    is_desc = bool(
+        re.search(r"(?:^|-)desc(?:riptive)?$", cleaned_lang)
+        or re.search(r"\b(audio\s+description|descriptive)\b", note_or_title or "", re.I)
+    )
+    cleaned_lang = re.sub(r"(?:^|-)desc(?:riptive)?$", "", cleaned_lang) or "und"
+
+    base_token = cleaned_lang.split("-", 1)[0]
+    bcp_base, iso3, lang_name = LANG_CATALOG.get(
+        base_token,
+        (
+            base_token if len(base_token) in (2, 3) else "und",
+            base_token if len(base_token) == 3 else "und",
+            base_token.upper() if base_token else "Unknown",
+        ),
+    )
+    probe_blob = f"{cleaned_lang} {note_or_title}".strip()
+    resolved_bcp, resolved_label = bcp_base, lang_name
+    for rule_base, pattern, cand_bcp, cand_label in REGIONAL_RULES:
+        if bcp_base == rule_base and pattern.search(probe_blob):
+            resolved_bcp, resolved_label = cand_bcp, cand_label
+            break
+    if is_desc:
+        resolved_label = f"{resolved_label} (Audio Description)"
+    return resolved_bcp, iso3, resolved_label, is_desc
 
 
 # --------------------------------------------------------------------------- #
@@ -810,16 +884,15 @@ class Aria2:
 # TMDB ground truth
 # --------------------------------------------------------------------------- #
 
-def _tmdb_get(path: str, extra: str = "") -> dict:
+def tmdb_meta(tmdb_id: int) -> dict:
     key = (CFG.get("tmdb_key") or "").strip()
     if not key:
         raise RuntimeError("tmdb_key not configured in grab.json")
-    url = f"https://api.themoviedb.org/3/{path}?api_key={key}{extra}"
-    return http_json(url) or {}
-
-
-def tmdb_meta(tmdb_id: int) -> dict:
-    data = _tmdb_get(f"movie/{int(tmdb_id)}", "&append_to_response=external_ids,alternative_titles")
+    url = (
+        f"https://api.themoviedb.org/3/movie/{int(tmdb_id)}"
+        f"?api_key={key}&append_to_response=external_ids,alternative_titles"
+    )
+    data = http_json(url) or {}
     ext = data.get("external_ids") or {}
     alts = ((data.get("alternative_titles") or {}).get("titles")) or []
     runtime = data.get("runtime") or 0
@@ -838,56 +911,6 @@ def tmdb_meta(tmdb_id: int) -> dict:
         "runtime": runtime,
         "poster": data.get("poster_path") or "",
     }
-
-
-def tv_meta(tmdb_id: int) -> dict:
-    data = _tmdb_get(f"tv/{int(tmdb_id)}", "&append_to_response=external_ids,alternative_titles")
-    ext = data.get("external_ids") or {}
-    alts = ((data.get("alternative_titles") or {}).get("results")) or []
-    seasons = []
-    for s in data.get("seasons") or []:
-        try:
-            n = int(s.get("season_number"))
-        except (TypeError, ValueError):
-            continue
-        if n < 0:
-            continue
-        seasons.append({"season": n, "count": int(s.get("episode_count") or 0),
-                        "air": s.get("air_date") or ""})
-    runs = [int(x) for x in (data.get("episode_run_time") or []) if str(x).isdigit()]
-    return {
-        "tmdb": int(tmdb_id),
-        "imdb": (ext.get("imdb_id") or "").strip(),
-        "title": (data.get("name") or "").strip(),
-        "original_title": (data.get("original_name") or "").strip(),
-        "original_language": (data.get("original_language") or "").strip().lower(),
-        "alternatives": [str(t.get("title") or "").strip() for t in alts if t.get("title")],
-        "year": (data.get("first_air_date") or "")[:4],
-        "runtime": runs[0] if runs else 0,
-        "poster": data.get("poster_path") or "",
-        "seasons": sorted(seasons, key=lambda s: s["season"]),
-    }
-
-
-def season_meta(tmdb_id: int, season: int) -> list[dict]:
-    """Aired episodes of one season, with the runtime TMDB reports (often 0)."""
-    data = _tmdb_get(f"tv/{int(tmdb_id)}/season/{int(season)}")
-    today = time.strftime("%Y-%m-%d")
-    out = []
-    for ep in data.get("episodes") or []:
-        try:
-            n = int(ep.get("episode_number"))
-        except (TypeError, ValueError):
-            continue
-        air = ep.get("air_date") or ""
-        if air and air > today:
-            continue                       # not out yet, nothing to download
-        try:
-            runtime = int(ep.get("runtime") or 0)
-        except (TypeError, ValueError):
-            runtime = 0
-        out.append({"episode": n, "runtime": runtime, "air": air, "name": ep.get("name") or ""})
-    return sorted(out, key=lambda e: e["episode"])
 
 
 # --------------------------------------------------------------------------- #
@@ -1019,189 +1042,7 @@ def rank(cands: list[dict]) -> tuple[list[dict], str]:
 
 
 # --------------------------------------------------------------------------- #
-# TV sources: Torrentio (packs + episodes) and EZTV (episodes)
-# --------------------------------------------------------------------------- #
-
-def _magnet_for(info_hash: str, name: str) -> str:
-    m = "magnet:?xt=urn:btih:" + info_hash + "&dn=" + urllib.parse.quote(name or "episode")
-    for tr in TRACKERS:
-        m += "&tr=" + urllib.parse.quote(tr)
-    return m
-
-
-def _parse_seeds(text: str) -> int:
-    m = re.search(r"(?:👤|seeders?:?)\s*(\d+)", text or "", re.I)
-    if m:
-        return int(m.group(1))
-    m = re.search(r"\b(\d+)\s*(?:seeds?|seeders)\b", text or "", re.I)
-    return int(m.group(1)) if m else 0
-
-
-def _parse_size(text: str) -> int:
-    m = re.search(r"((?:💾|size:?)\s*)?(\d+(?:\.\d+)?)\s*(GB|MB)\b", text or "", re.I)
-    if not m:
-        return 0
-    try:
-        val = float(m.group(2))
-    except (TypeError, ValueError):
-        return 0
-    return int(val * (1024 ** 3 if m.group(3).upper() == "GB" else 1024 ** 2))
-
-
-def torrentio_tv(imdb: str, season: int, episode: int) -> list[dict]:
-    """Rows for one episode, packs included. Torrentio reports seeds in the stream title."""
-    if not imdb:
-        return []
-    base = (CFG.get("torrentio_base") or TORRENTIO_BASE).rstrip("/")
-    url = f"{base}/stream/series/{urllib.parse.quote(imdb)}:{int(season)}:{int(episode)}.json"
-    try:
-        data = http_json(url, timeout=30)
-    except Exception as e:
-        log(f"torrentio tv {imdb} {season}x{episode}: {e}")
-        return []
-    out = []
-    for st in data.get("streams") or []:
-        info_hash = (st.get("infoHash") or "").lower()
-        if not info_hash:
-            continue
-        blob = f"{st.get('name') or ''} {st.get('title') or ''}"
-        filename = ((st.get("behaviorHints") or {}).get("filename")) or ""
-        text = f"{filename} {blob}"
-        key = episode_key(filename or blob)
-        pack = bool(filename or blob) and key is None
-        quality = (QUALITY_RE.search(text).group(1).lower() if QUALITY_RE.search(text) else "")
-        if not quality:
-            continue
-        name = filename or blob.strip()
-        out.append({
-            "source": "torrentio",
-            "quality": quality,
-            "size": _parse_size(blob) or _parse_size(filename),
-            "seeds": _parse_seeds(blob),
-            "peers": 0,
-            "hash": info_hash,
-            "magnet": _magnet_for(info_hash, name),
-            "title": name,
-            "torrent_name": name,
-            "pack": pack,
-        })
-    return out
-
-
-def eztv_tv(imdb: str, season: int) -> list[dict]:
-    """Every torrent EZTV has for one season of one show, as per-episode rows."""
-    if not imdb:
-        return []
-    base = (CFG.get("eztv_base") or EZTV_BASE).rstrip("/")
-    num = imdb[2:] if imdb.startswith("tt") else imdb
-    url = f"{base}/api/get-torrents?imdb_id={urllib.parse.quote(num)}&season={int(season)}&limit=100"
-    try:
-        data = http_json(url, timeout=30)
-    except Exception as e:
-        log(f"eztv {imdb} s{season}: {e}")
-        return []
-    out = []
-    for t in data.get("torrents") or []:
-        h = (t.get("hash") or "").lower()
-        if not h:
-            continue
-        name = t.get("filename") or t.get("title") or ""
-        key = episode_key(name)
-        if not key or key[0] != int(season):
-            continue
-        quality = (QUALITY_RE.search(name).group(1).lower() if QUALITY_RE.search(name) else "")
-        if not quality:
-            continue
-        out.append({
-            "source": "eztv",
-            "quality": quality,
-            "size": int(t.get("size_bytes") or 0),
-            "seeds": int(t.get("seeds") or 0),
-            "peers": int(t.get("peers") or 0),
-            "hash": h,
-            "magnet": t.get("magnet_url") or _magnet_for(h, name),
-            "title": name,
-            "torrent_name": name,
-            "pack": False,
-            "episode": key[1],
-        })
-    return out
-
-
-def _best(rows: list[dict], runtime: int) -> dict | None:
-    """Highest quality that clears min_seeds and the size sanity floor."""
-    allow = QUALITY_RANK.get(CFG["max_quality"], 3)
-    min_seeds = int(CFG["min_seeds"])
-    ok = []
-    for c in rows:
-        if not (0 < QUALITY_RANK.get(c["quality"], 0) <= allow):
-            continue
-        if c["seeds"] < min_seeds:
-            continue
-        good, _why = size_sane(c["size"], c["quality"], runtime)
-        if not good:
-            continue
-        ok.append(c)
-    if not ok:
-        return None
-    ok.sort(key=lambda c: (QUALITY_RANK.get(c["quality"], 0), c["seeds"], c["size"]), reverse=True)
-    return ok[0]
-
-
-def plan_season(meta: dict, season: int) -> dict:
-    """
-    Pre-flight. Returns {"ok": True, "route", "episodes", "total"} or {"ok": False, "reason"}.
-    Nothing is downloaded here; the whole season must be sourceable before a byte is spent.
-    """
-    episodes = season_meta(meta["tmdb"], season)
-    if not episodes:
-        return {"ok": False, "reason": f"TMDB lists no aired episodes for season {season}"}
-    want = [e["episode"] for e in episodes]
-    if want != list(range(1, len(want) + 1)):
-        # a gap in TMDB's own numbering (a pulled episode): accept, but require exactly what it lists
-        pass
-    imdb = meta.get("imdb") or ""
-    if not imdb:
-        return {"ok": False, "reason": "TMDB has no IMDb id for this show, so no source can be searched"}
-
-    runtimes = {e["episode"]: (e["runtime"] or meta.get("runtime") or 0) for e in episodes}
-
-    # route 1: a single season pack
-    first = torrentio_tv(imdb, season, want[0])
-    packs = [r for r in first if r.get("pack")]
-    for p in sorted(packs, key=lambda c: (QUALITY_RANK.get(c["quality"], 0), c["seeds"]), reverse=True):
-        if p["seeds"] < int(CFG["min_seeds"]):
-            continue
-        if not (0 < QUALITY_RANK.get(p["quality"], 0) <= QUALITY_RANK.get(CFG["max_quality"], 3)):
-            continue
-        total = p["size"]
-        if total and sum(runtimes.values()) and size_sane(total, p["quality"], sum(runtimes.values()))[0]:
-            return {"ok": True, "route": "pack", "magnet": p, "episodes": want,
-                    "total": total, "titles": {e["episode"]: e["name"] for e in episodes}}
-
-    # route 2: every episode, all of them, or nothing
-    eztv_rows = eztv_tv(imdb, season)
-    picks: dict[int, dict] = {}
-    missing: list[int] = []
-    total = 0
-    for n in want:
-        rows = [r for r in first if r.get("episode") == n] + [r for r in eztv_rows if r.get("episode") == n]
-        best = _best(rows, runtimes.get(n, 0))
-        if not best:
-            missing.append(n)
-            continue
-        picks[n] = best
-        total += int(best["size"] or 0)
-    if missing:
-        return {"ok": False,
-                "reason": "no healthy source for episode(s) " + ", ".join(f"E{m:02d}" for m in missing)}
-
-    return {"ok": True, "route": "episodes", "picks": picks, "episodes": want,
-            "total": total, "titles": {e["episode"]: e["name"] for e in episodes}}
-
-
-# --------------------------------------------------------------------------- #
-# YouTube (yt-dlp) resolution — single video + single original audio (Phase 2B)
+# YouTube (yt-dlp) resolution + multi-language / auto-dub enumeration (Phase 2B)
 # --------------------------------------------------------------------------- #
 
 YTDLP_BASE_ARGS = [
@@ -1306,11 +1147,11 @@ def _estimate_stream_bytes(fmt: dict, duration_sec: int) -> int:
     return 0
 
 
-def select_yt_streams(info: dict, meta: dict) -> tuple[dict | None, dict | None, str]:
+def select_yt_streams(info: dict, meta: dict) -> tuple[dict | None, list[dict], str]:
     """
     Pick the best <=max_quality video stream (preferring m3u8 so YouTube never 403s
-    mid-download, with direct https kept as fallback) plus the single best audio stream,
-    preferring the film's original language and skipping audio-description tracks.
+    mid-download, with direct https kept as fallback) and enumerate the original audio
+    track plus EVERY unique auto-dubbed / multi-language / descriptive stream.
     """
     formats = info.get("formats") or []
     max_h = QUALITY_MAX_HEIGHT.get(CFG.get("max_quality", "1080p"), 1080)
@@ -1343,7 +1184,7 @@ def select_yt_streams(info: dict, meta: dict) -> tuple[dict | None, dict | None,
         video_cands.append((is_video_only, h, is_m3u8, is_avc, tbr, f))
 
     if not video_cands:
-        return None, None, f"no YouTube video stream at or below {CFG.get('max_quality', '1080p')}"
+        return None, [], f"no YouTube video stream at or below {CFG.get('max_quality', '1080p')}"
 
     video_cands.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]), reverse=True)
     best_v = video_cands[0][5]
@@ -1353,12 +1194,13 @@ def select_yt_streams(info: dict, meta: dict) -> tuple[dict | None, dict | None,
     for item in video_cands[1:]:
         cand_f = item[5]
         cand_fid = str(cand_f.get("format_id") or "")
-        if int(cand_f.get("height") or 0) == v_height and cand_fid and cand_fid != best_v_fid \
-                and cand_fid not in v_fallbacks:
+        if int(cand_f.get(
+                "height") or 0) == v_height and cand_fid and cand_fid != best_v_fid and cand_fid not in v_fallbacks:
             v_fallbacks.append(cand_fid)
             if len(v_fallbacks) >= 3:
                 break
 
+    v_size = _estimate_stream_bytes(best_v, duration_sec)
     video_pick = {
         "format_id": best_v_fid,
         "fallback_format_ids": v_fallbacks,
@@ -1367,39 +1209,54 @@ def select_yt_streams(info: dict, meta: dict) -> tuple[dict | None, dict | None,
         "quality": _quality_label_for_height(v_height),
         "vcodec": str(best_v.get("vcodec") or ""),
         "protocol": str(best_v.get("protocol") or ""),
-        "size": _estimate_stream_bytes(best_v, duration_sec),
+        "size": v_size,
+        "label": f"{_quality_label_for_height(v_height)} video",
     }
 
-    # Audio-only streams first; fall back to muxed streams if the source has none
+    # Enumerate audio-only streams first; fall back to muxed streams if none exist
     audio_formats = [
         f for f in formats
         if str(f.get("acodec") or "none").lower() != "none"
            and str(f.get("vcodec") or "none").lower() == "none"
     ]
     if not audio_formats:
-        audio_formats = [f for f in formats if str(f.get("acodec") or "none").lower() != "none"]
-    if not audio_formats:
-        return None, None, "no YouTube audio stream found"
+        audio_formats = [
+            f for f in formats
+            if str(f.get("acodec") or "none").lower() != "none"
+        ]
 
-    orig = (meta.get("original_language") or "").strip().lower()
-    allowed = expected_lang_codes(orig)
+    if not audio_formats:
+        return None, [], "no YouTube audio stream found"
+
+    orig_lang_meta = (meta.get("original_language") or "").strip().lower()
+    allowed_orig = expected_lang_codes(orig_lang_meta)
     video_default_lang = str(info.get("language") or "").strip().lower()
 
-    ranked: list[tuple[tuple, dict]] = []
+    # Collect all candidates per (bcp_lang, is_original, is_desc), ranking high-quality
+    # m3u8 (234-x) first so multi-dub downloads never hit YouTube's n-challenge 403 block,
+    # while keeping direct https (140-x / 251-x) as automatic fallback formats.
+    buckets: dict[tuple[str, bool, bool], list[tuple[tuple, dict]]] = {}
+
     for f in audio_formats:
         fid = str(f.get("format_id") or "").strip()
         if not fid:
             continue
-        note_low = str(f.get("format_note") or "").strip().lower()
-        raw_lang = str(f.get("language") or video_default_lang or "und").strip().lower()
-        base = re.split(r"[-_]", raw_lang)[0] or "und"
+        note = str(f.get("format_note") or "").strip()
+        note_low = note.lower()
+        raw_lang = str(f.get("language") or video_default_lang or "und").strip()
+        bcp_lang, iso3, label, is_desc = classify_lang_and_region(raw_lang, note)
+
         try:
             lang_pref = int(f.get("language_preference") or 0)
         except (TypeError, ValueError):
             lang_pref = 0
-        is_desc = 1 if (re.search(r"(?:^|-)desc(?:riptive)?$", raw_lang)
-                        or "audio description" in note_low or "descriptive" in note_low) else 0
-        matches = 1 if (allowed and base in allowed) else 0
+
+        is_dub_note = "dub" in note_low or lang_pref < 0
+        is_orig_note = "original" in note_low or lang_pref > 0
+        base_bcp = bcp_lang.split("-", 1)[0]
+        matches_tmdb_orig = bool(allowed_orig and (base_bcp in allowed_orig or iso3 in allowed_orig))
+
+        is_original = bool((is_orig_note or (matches_tmdb_orig and not is_dub_note)) and not is_desc)
 
         proto = str(f.get("protocol") or "").lower()
         is_m3u8 = 1 if proto in ("m3u8", "m3u8_native") else 0
@@ -1417,38 +1274,68 @@ def select_yt_streams(info: dict, meta: dict) -> tuple[dict | None, dict | None,
             abr = float(f.get("abr") or f.get("tbr") or 0.0)
         except (TypeError, ValueError):
             abr = 0.0
+        asize = _estimate_stream_bytes(f, duration_sec)
 
-        key = (1 - is_desc, matches, 1 if lang_pref > 0 else 0,
-               is_m3u8, tier_rank, is_non_drc, is_aac, abr)
-        ranked.append((key, {
+        rank_tuple = (is_m3u8, tier_rank, is_non_drc, is_aac, abr, asize)
+        track_info = {
             "format_id": fid,
             "fallback_format_ids": [],
             "ext": ext,
-            "lang": base,
-            "iso3": iso3_for(base),
-            "desc": bool(is_desc),
+            "lang": bcp_lang,
+            "iso3": iso3,
+            "label": label,
+            "original": is_original,
             "protocol": proto,
             "acodec": acodec,
-            "size": _estimate_stream_bytes(f, duration_sec),
-        }))
+            "abr": abr,
+            "size": asize,
+            "format_note": note,
+        }
+        bkey = (bcp_lang, is_original, is_desc)
+        buckets.setdefault(bkey, []).append((rank_tuple, track_info))
 
-    if not ranked:
-        return None, None, "no usable YouTube audio stream"
+    selected: list[dict] = []
+    for entries in buckets.values():
+        entries.sort(key=lambda item: item[0], reverse=True)
+        primary = entries[0][1]
+        seen_fids = {primary["format_id"]}
+        fallbacks: list[str] = []
+        for _rt, backup in entries[1:]:
+            bfid = backup["format_id"]
+            if bfid not in seen_fids:
+                seen_fids.add(bfid)
+                fallbacks.append(bfid)
+                if len(fallbacks) >= 3:
+                    break
+        primary["fallback_format_ids"] = fallbacks
+        selected.append(primary)
 
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    audio_pick = ranked[0][1]
-    seen_fids = {audio_pick["format_id"]}
-    for _key, backup in ranked[1:]:
-        bfid = backup["format_id"]
-        # Fallbacks stay plain: same language, and never the audio-description track
-        if backup["desc"] or backup["lang"] != audio_pick["lang"] or bfid in seen_fids:
-            continue
-        seen_fids.add(bfid)
-        audio_pick["fallback_format_ids"].append(bfid)
-        if len(audio_pick["fallback_format_ids"]) >= 3:
-            break
+    # Ensure at least one track is marked original/default
+    if not any(t["original"] for t in selected):
+        if allowed_orig:
+            for t in selected:
+                if t["lang"].split("-", 1)[0] in allowed_orig or t["iso3"] in allowed_orig:
+                    t["original"] = True
+                    break
+        if not any(t["original"] for t in selected):
+            selected[0]["original"] = True
 
-    return video_pick, audio_pick, ""
+    # Sort original first, then alphabetical by display label
+    selected.sort(key=lambda t: (0 if t["original"] else 1, t["label"].lower(), t["lang"]))
+
+    # Disambiguate any duplicate labels (e.g., an original English and dubbed English track)
+    label_counts: dict[str, int] = {}
+    for t in selected:
+        lk = t["label"].lower()
+        label_counts[lk] = label_counts.get(lk, 0) + 1
+    for i, t in enumerate(selected):
+        t["index"] = i
+        t["default"] = (i == 0)
+        if label_counts[t["label"].lower()] > 1:
+            suffix = "Original" if t["original"] else "Dub"
+            t["label"] = f"{t['label']} ({suffix})"
+
+    return video_pick, selected, ""
 
 
 def yt_probe_video(video_url: str, meta: dict, enforce_title: bool = True) -> tuple[dict | None, str]:
@@ -1470,11 +1357,11 @@ def yt_probe_video(video_url: str, meta: dict, enforce_title: bool = True) -> tu
     if not ok_dur:
         return None, dur_why
 
-    video_pick, audio_pick, stream_why = select_yt_streams(info, meta)
-    if not video_pick or not audio_pick:
+    video_pick, audio_tracks, stream_why = select_yt_streams(info, meta)
+    if not video_pick or not audio_tracks:
         return None, stream_why or "no usable YouTube streams"
 
-    est_size = int(video_pick["size"]) + int(audio_pick["size"])
+    est_size = int(video_pick["size"]) + sum(int(t["size"]) for t in audio_tracks)
     vid_id = str(info.get("id") or "").strip()
     webpage_url = str(info.get("webpage_url") or video_url).strip()
 
@@ -1490,8 +1377,7 @@ def yt_probe_video(video_url: str, meta: dict, enforce_title: bool = True) -> tu
         "quality": video_pick["quality"],
         "height": video_pick["height"],
         "video_format": video_pick,
-        "audio_format": audio_pick,
-        "audio_lang": audio_pick["lang"],
+        "audio_tracks": audio_tracks,
         "size": est_size,
         "seeds": 999,
         "peers": 0,
@@ -1504,7 +1390,7 @@ def yt_probe_video(video_url: str, meta: dict, enforce_title: bool = True) -> tu
 
 
 def yt_candidates(meta: dict, yt_url: str = "") -> tuple[list[dict], str]:
-    """Search YouTube (or inspect an explicit yt_url) and return a gated single-audio candidate."""
+    """Search YouTube (or inspect an explicit yt_url) and return gated multi-audio candidates."""
     if not YTDLP:
         return [], "yt-dlp not found"
 
@@ -1611,21 +1497,23 @@ def resolve(tmdb_id: int, yt_url: str = "") -> tuple[dict, list[dict], str]:
 
 
 # --------------------------------------------------------------------------- #
-# YouTube download + FFmpeg single-audio muxing (Phase 2B)
+# YouTube download + FFmpeg multi-audio muxing (Phase 2B)
 # --------------------------------------------------------------------------- #
 
 def build_yt_mux_cmd(
         video_path: Path,
-        audio_path: Path,
+        audio_items: list[tuple[Path, dict]],
         out_path: Path,
         vcodec: str = "",
-        acodec: str = "",
-        lang: str = "und",
 ) -> list[str]:
-    """Build the FFmpeg command muxing one video stream with one audio stream into MP4."""
-    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-i", str(video_path), "-i", str(audio_path),
-           "-map", "0:v:0", "-map", "1:a:0"]
+    """Build FFmpeg command muxing video + original + all auto-dubbed audio tracks into MP4."""
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(video_path)]
+    for apath, _track in audio_items:
+        cmd.extend(["-i", str(apath)])
+
+    cmd.extend(["-map", "0:v:0"])
+    for idx in range(len(audio_items)):
+        cmd.extend(["-map", f"{idx + 1}:a:0"])
 
     vc_low = (vcodec or "").lower()
     if vc_low.startswith("avc1") or vc_low in ("h264", "avc", ""):
@@ -1633,13 +1521,22 @@ def build_yt_mux_cmd(
     else:
         cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"])
 
-    if "mp4a" in (acodec or "").lower() or (acodec or "").lower() == "aac":
+    all_aac = all(
+        ("mp4a" in str(t.get("acodec") or "").lower() or str(t.get("acodec") or "").lower() == "aac")
+        for _p, t in audio_items
+    )
+    if all_aac:
         cmd.extend(["-c:a", "copy"])
     else:
         cmd.extend(["-c:a", "aac", "-b:a", "160k"])
 
-    cmd.extend(["-metadata:s:a:0", f"language={lang or 'und'}"])
-    cmd.extend(["-disposition:a:0", "default"])
+    for idx, (_apath, track) in enumerate(audio_items):
+        iso3 = str(track.get("iso3") or "und")
+        label = re.sub(r"[\r\n\t]+", " ", str(track.get("label") or f"Track {idx + 1}")).strip()
+        cmd.extend([f"-metadata:s:a:{idx}", f"language={iso3}"])
+        cmd.extend([f"-metadata:s:a:{idx}", f"title={label}"])
+        cmd.extend([f"-disposition:a:{idx}", "default" if idx == 0 else "0"])
+
     cmd.extend(["-movflags", "+faststart", str(out_path)])
     return cmd
 
@@ -1682,12 +1579,13 @@ def _yt_download_track_with_fallback(url: str, stream_spec: dict, out_template: 
         except Exception as exc:
             last_exc = exc
             if idx + 1 < len(candidates):
-                log(f"yt-dlp format {fid} failed, trying fallback {candidates[idx + 1]}")
+                lbl = stream_spec.get("label") or stream_spec.get("lang") or fid
+                log(f"yt-dlp format {fid} failed for {lbl}, trying fallback {candidates[idx + 1]}")
     raise last_exc
 
 
 def run_yt_job(job: dict, cand: dict) -> None:
-    """Download video + original audio via yt-dlp (with format fallback), mux, verify, and file."""
+    """Download video + all audio tracks via yt-dlp (with format fallback & non-fatal dub skip), mux, verify, and file."""
     staging_dir = job_dir(job)
     try:
         if not YTDLP or not FFMPEG:
@@ -1695,35 +1593,54 @@ def run_yt_job(job: dict, cand: dict) -> None:
         staging_dir.mkdir(parents=True, exist_ok=True)
         url = cand["webpage_url"]
         vpick = cand["video_format"]
-        apick = cand["audio_format"]
+        atracks = cand["audio_tracks"]
+        total_steps = 1 + len(atracks) + 1
 
         if job.get("state") == "cancelled":
             return
 
-        log(f"yt-dlp start {job['title']} [{cand['quality']}]")
+        log(f"yt-dlp start {job['title']} [{cand['quality']}] ({len(atracks)} audio track(s))")
         video_file = _yt_download_track_with_fallback(url, vpick, staging_dir / "video.%(ext)s")
-        job["progress"] = 0.5
+        job["progress"] = round(1.0 / total_steps, 3)
         save_jobs()
+
+        audio_items: list[tuple[Path, dict]] = []
+        for idx, track in enumerate(atracks):
+            if job.get("state") == "cancelled":
+                return
+            out_tpl = staging_dir / f"audio_{idx:02d}_{safe_name(track['lang'])}.%(ext)s"
+            try:
+                afile = _yt_download_track_with_fallback(url, track, out_tpl)
+                audio_items.append((afile, track))
+            except Exception as exc:
+                if track.get("original"):
+                    raise
+                log(f"warning: skipping dub {track['label']} ({track['lang']}): {exc}")
+            job["progress"] = round((2 + idx) / total_steps, 3)
+            save_jobs()
+
+        if not audio_items:
+            raise RuntimeError("no YouTube audio tracks downloaded")
+
         if job.get("state") == "cancelled":
             return
 
-        audio_file = _yt_download_track_with_fallback(url, apick, staging_dir / "audio.%(ext)s")
-        job["progress"] = 0.8
-        save_jobs()
-        if job.get("state") == "cancelled":
-            return
+        # Keep job["audio_tracks"] aligned with the exact tracks muxed into the output file
+        job["audio_tracks"] = [
+            {
+                "index": i,
+                "lang": t["lang"],
+                "iso3": t["iso3"],
+                "label": t["label"],
+                "original": t["original"],
+            }
+            for i, (_p, t) in enumerate(audio_items)
+        ]
 
         job["state"] = "muxing"
         save_jobs()
         muxed_path = staging_dir / "muxed.mp4"
-        mux_cmd = build_yt_mux_cmd(
-            video_file,
-            audio_file,
-            muxed_path,
-            vcodec=vpick.get("vcodec", ""),
-            acodec=apick.get("acodec", ""),
-            lang=apick.get("iso3", "und"),
-        )
+        mux_cmd = build_yt_mux_cmd(video_file, audio_items, muxed_path, vcodec=vpick.get("vcodec", ""))
         res = subprocess.run(mux_cmd, capture_output=True, timeout=1800)
         if res.returncode != 0 or not muxed_path.is_file():
             err = res.stderr.decode("utf-8", "replace").strip()[-300:]
@@ -1741,7 +1658,7 @@ def run_yt_job(job: dict, cand: dict) -> None:
 
         job["state"] = "moving"
         if finalize(job, muxed_path):
-            log(f"yt-dlp filed {job['title']}")
+            log(f"yt-dlp filed {job['title']} with {len(audio_items)} audio track(s)")
     except Exception as exc:
         if job.get("state") != "cancelled":
             job["state"] = "failed"
@@ -1756,220 +1673,6 @@ def run_yt_job(job: dict, cand: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# season download, gate, and filing (Phase 4)
-# --------------------------------------------------------------------------- #
-
-def _season_candidates(job: dict, season: int, want: list[int]) -> dict[int, Path]:
-    """Video files currently in staging that belong to this job's show and season."""
-    found: dict[int, Path] = {}
-    staging = Path(CFG["staging_root"])
-    if not staging.is_dir():
-        return found
-    max_depth = int(CFG.get("watch_depth") or 3)
-    try:
-        base_parts = len(staging.resolve().parts)
-    except OSError:
-        return found
-    for dirpath, dirs, files in os.walk(staging):
-        here = Path(dirpath)
-        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
-        try:
-            if len(here.resolve().parts) - base_parts >= max_depth:
-                dirs[:] = []
-        except OSError:
-            pass
-        for f in files:
-            p = here / f
-            if p.suffix.lower() not in VIDEO_EXT:
-                continue
-            key = episode_key(f)
-            if not key or key[0] != season or key[1] not in want:
-                continue
-            if key[1] in found:
-                continue                       # first one wins; a duplicate copy is ignored
-            if not identity_match([here.name, p.stem, ""], job):
-                continue
-            found[key[1]] = p
-    return found
-
-
-def _stable(found: dict[int, Path], want: list[int]) -> bool:
-    if set(found) != set(want):
-        return False
-    try:
-        return all(found[n].stat().st_size > int(CFG["min_file_mb"]) * 1024 * 1024 for n in want)
-    except OSError:
-        return False
-
-
-def file_season_into_library(job: dict, files: dict[int, Path]) -> Path:
-    """Move a complete, verified season into <Show> (Year) [tmdb-tv-<id>]/Season NN/."""
-    lib = Path(CFG["library_root"])
-    show = safe_name(job.get("title") or "show")
-    year = job.get("year") or ""
-    folder = f"{show} ({year}) [tmdb-tv-{job['tmdb']}]" if year else f"{show} [tmdb-tv-{job['tmdb']}]"
-    season_dir = lib / folder / f"Season {int(job['season']):02d}"
-    season_dir.mkdir(parents=True, exist_ok=True)
-    for ep in sorted(files):
-        src = files[ep]
-        dest = season_dir / f"{show} - S{int(job['season']):02d}E{ep:02d}{src.suffix.lower()}"
-        n = 2
-        while dest.exists():
-            dest = season_dir / f"{show} - S{int(job['season']):02d}E{ep:02d} ({n}){src.suffix.lower()}"
-            n += 1
-        shutil.move(str(src), str(dest))
-    return season_dir
-
-
-def verify_season(job: dict, files: dict[int, Path]) -> list[str]:
-    """Every episode must pass. Returns the failure reasons ("" list when clean)."""
-    problems: list[str] = []
-    want = list(job.get("episodes") or [])
-    if sorted(files) != sorted(want):
-        missing = [e for e in want if e not in files]
-        if missing:
-            problems.append("missing episode(s) " + ", ".join(f"E{e:02d}" for e in missing))
-        extra = [e for e in files if e not in want]
-        if extra:
-            problems.append("unexpected episode(s) " + ", ".join(f"E{e:02d}" for e in extra))
-        return problems
-
-    runtimes = job.get("episode_runtimes") or {}
-    for ep in want:
-        p = files[ep]
-        info = ffprobe_media(p)
-        names = [p.parent.name, p.stem, info.get("title", "")]
-        if not info["ok"]:
-            problems.append(f"E{ep:02d}: unreadable ({info.get('error')})")
-            continue
-        want_rt = int(runtimes.get(str(ep)) or job.get("runtime") or 0)
-        r_ok = runtime_ok(info["seconds"], want_rt)
-        if r_ok is False:
-            problems.append(f"E{ep:02d}: runtime {info['seconds']}s vs {want_rt} min")
-            continue
-        res_ok = resolution_ok(info["width"], info["height"], job.get("quality") or "")
-        if res_ok is False:
-            problems.append(f"E{ep:02d}: {info['width']}x{info['height']} vs {job.get('quality')}")
-            continue
-        if audio_language_ok(info.get("audio_langs") or [], job, names) is False:
-            langs = ",".join(info.get("audio_langs") or []) or "dubbed-tag"
-            problems.append(f"E{ep:02d}: audio language {langs} vs {job.get('original_language')}")
-    return problems
-
-
-def _hand_over(job: dict, magnet: str, label: str) -> None:
-    """Give one magnet to the client, or write it for the watcher in drop mode."""
-    staging = Path(CFG["staging_root"])
-    staging.mkdir(parents=True, exist_ok=True)
-    if CFG["client"] == "aria2" and ARIA:
-        try:
-            ARIA.add(magnet, job_dir(job))
-        except Exception as e:
-            log(f"aria2 {label}: {e}")
-        return
-    if CFG["client"] == "fdm":
-        try:
-            subprocess.Popen([CFG["fdm_path"], magnet], close_fds=True)
-        except Exception as e:
-            log(f"fdm {label}: {e}")
-        time.sleep(0.3)
-        return
-    path = Path(job["magnet_file"])
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(magnet + "\n")
-
-
-def run_season_job(job: dict, plan: dict) -> None:
-    """Hand the season over, wait for it to stop growing, verify every episode, then file it."""
-    season = int(job["season"])
-    want = list(plan["episodes"])
-    try:
-        if CFG["client"] == "aria2" and not ARIA:
-            raise RuntimeError("aria2 client selected but the RPC is unavailable")
-        if CFG["client"] == "fdm" and not Path(CFG["fdm_path"]).exists():
-            raise RuntimeError(f"fdm not found: {CFG['fdm_path']}")
-
-        job["state"] = "downloading_season"
-        job["episodes_done"] = 0
-        save_jobs()
-
-        if plan["route"] == "pack":
-            log(f"season {season} {job['title']}: handing over a pack ({human(plan['total'])})")
-            _hand_over(job, plan["magnet"]["magnet"], f"{job['title']} S{season:02d} pack")
-        else:
-            log(f"season {season} {job['title']}: handing over {len(want)} episode(s) ({human(plan['total'])})")
-            for ep in want:
-                if job.get("state") == "cancelled":
-                    return
-                _hand_over(job, plan["picks"][ep]["magnet"], f"S{season:02d}E{ep:02d}")
-
-        deadline = time.time() + int(CFG.get("season_download_timeout_sec") or 21600)
-        stable = 0
-        last_sig = ""
-        while time.time() < deadline:
-            if job.get("state") == "cancelled":
-                return
-            found = _season_candidates(job, season, want)
-            job["episodes_done"] = len(found)
-            sig = "|".join(f"{k}:{v.stat().st_size}" for k, v in sorted(found.items()) if v.exists())
-            if _stable(found, want) and not staging_temp_active() and sig == last_sig:
-                stable += 1
-                if stable >= SEASON_STABLE_POLLS:
-                    break
-            else:
-                stable = 0
-            last_sig = sig
-            save_jobs()
-            STOP.wait(SEASON_POLL_SEC)
-        else:
-            found = _season_candidates(job, season, want)
-            raise RuntimeError(
-                f"timed out with {len(found)}/{len(want)} episode(s) on disk"
-            )
-
-        found = _season_candidates(job, season, want)
-        job["state"] = "verifying"
-        job["progress"] = 0.6
-        save_jobs()
-        problems = verify_season(job, found)
-        if problems:
-            job["error"] = "rejected season: " + "; ".join(problems[:6])
-            job["permanent"] = True
-            job["state"] = "failed"
-            save_jobs()
-            log(f"season rejected {job['title']} S{season:02d}: {'; '.join(problems[:6])}")
-            for p in found.values():
-                delete_candidate(p)
-            return
-
-        job["state"] = "filing"
-        save_jobs()
-        season_dir = file_season_into_library(job, found)
-        job["path"] = str(season_dir)
-        job["progress"] = 1.0
-        job["state"] = "done"
-        save_jobs()
-        log(f"filed season {job['title']} S{season:02d} ({len(found)} episode(s)) -> {season_dir}")
-        for p in found.values():
-            clear_source_folder(p)
-        poke_scan()
-    except Exception as exc:
-        if job.get("state") != "cancelled":
-            job["state"] = "failed"
-            job["permanent"] = True
-            job["error"] = str(exc)
-            save_jobs()
-            log(f"season failed {job.get('title') or job['tmdb']} S{season:02d}: {exc}")
-    finally:
-        mf = job.get("magnet_file")
-        if mf:
-            try:
-                Path(mf).unlink()
-            except OSError:
-                pass
-
-
-# --------------------------------------------------------------------------- #
 # jobs
 # --------------------------------------------------------------------------- #
 
@@ -1978,12 +1681,6 @@ def new_job(tmdb_id: int) -> dict:
         "id": uuid.uuid4().hex[:12],
         "tmdb": tmdb_id,
         "tmdb_id": tmdb_id,
-        "kind": "movie",
-        "season": 0,
-        "episodes": [],
-        "episodes_done": 0,
-        "episode_runtimes": {},
-        "route": "",
         "imdb_id": "",
         "source": "yts",
         "title": "",
@@ -1995,7 +1692,7 @@ def new_job(tmdb_id: int) -> dict:
         "poster_path": "",
         "yts_title": "",
         "yt_url": "",
-        "audio_lang": "",
+        "audio_tracks": [],
         "quality": "",
         "size": 0,
         "hash": "",
@@ -2210,12 +1907,9 @@ def evaluate(video: Path, folder: str, size: int):
 
     verdict: "file" (all gates pass), "review" (right film, unrecognised name, or
     undecidable), "reject" (wrong film or dub-only audio replacement).
-    Season jobs are handled by run_season_job and skipped here.
     """
     with JOBS_LOCK:
-        pending = [j for j in JOBS.values()
-                   if j["state"] == "handed_off" and j.get("source", "yts") == "yts"
-                   and j.get("kind") != "season"]
+        pending = [j for j in JOBS.values() if j["state"] == "handed_off" and j.get("source", "yts") == "yts"]
     if not pending:
         return None
 
@@ -2414,9 +2108,7 @@ def handle_file(p: Path, folder: str, min_size: int) -> None:
 def aria_tick() -> None:
     changed = False
     with JOBS_LOCK:
-        active = [j for j in JOBS.values()
-                  if j["state"] == "downloading" and j.get("source", "yts") == "yts"
-                  and j.get("kind") != "season"]
+        active = [j for j in JOBS.values() if j["state"] == "downloading" and j.get("source", "yts") == "yts"]
     for job in active:
         st = ARIA.status(job["gid"])
         if not st:
@@ -2463,7 +2155,7 @@ def scan_roots(min_size: int) -> None:
     lib = Path(CFG["library_root"]).resolve()
     max_depth = int(CFG.get("watch_depth") or 3)
     with JOBS_LOCK:
-        skip_dirs = {
+        yt_dirs = {
             (Path(CFG["staging_root"]) / j["dir"]).resolve()
             for j in JOBS.values()
             if j.get("source") == "youtube" and j.get("dir") and j.get("state") in ACTIVE_STATES
@@ -2481,7 +2173,7 @@ def scan_roots(min_size: int) -> None:
             dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
             try:
                 resolved_here = here.resolve()
-                if resolved_here == lib or resolved_here in skip_dirs:
+                if resolved_here == lib or resolved_here in yt_dirs:
                     dirs[:] = []
                     continue
                 depth = len(resolved_here.parts) - base_parts
@@ -2521,7 +2213,7 @@ td{padding:9px 8px;border-bottom:1px solid #1b1b20;vertical-align:top}
 .mono{font:11px ui-monospace;color:#8a7d55;word-break:break-all}
 .bar{height:5px;background:#1b1b20;border-radius:3px;overflow:hidden;margin-top:6px}
 .bar>i{display:block;height:100%;background:#c8a24a}
-.done{color:#6cc07a}.fail{color:#d66}.moving,.handed_off,.muxing,.downloading_season,.verifying,.filing,.preflight{color:#c8a24a}
+.done{color:#6cc07a}.fail{color:#d66}.moving,.handed_off,.muxing{color:#c8a24a}
 .review{color:#c8a24a;font-weight:600}
 .poster{width:46px;border-radius:3px;display:block}
 button{background:#1b1b20;color:#bbb;border:1px solid #2b2b32;border-radius:4px;padding:4px 9px;cursor:pointer;font-size:12px;margin-bottom:4px}
@@ -2534,10 +2226,10 @@ async function tick(){
   const r = await fetch('/queue'); const rows = await r.json();
   document.getElementById('rows').innerHTML = rows.map(j=>{
     const cls = j.state==='done'?'done':j.state==='failed'?'fail':j.state==='needs_review'?'review':'';
-    const tag = j.kind==='season' ? `S${String(j.season).padStart(2,'0')} · ${j.episodes_done||0}/${(j.episodes||[]).length}` : '';
+    const aud = (j.audio_tracks && j.audio_tracks.length) ? ' · '+j.audio_tracks.length+' audio' : '';
     return `<tr><td>${j.poster_url?`<img class=poster src="${j.poster_url}">`:''}</td><td>
-    <div class="t">${j.title||'…'} ${j.year?('('+j.year+')'):''} ${tag}</div>
-    <div class="s">tmdb ${j.tmdb} · ${j.source||'yts'} · ${j.quality} · ${j.size_h} · ${j.runtime_h}</div>
+    <div class="t">${j.title||'…'} ${j.year?('('+j.year+')'):''}</div>
+    <div class="s">tmdb ${j.tmdb} · ${j.source||'yts'} · ${j.quality} · ${j.size_h}${aud} · ${j.runtime_h}</div>
     <div class="s ${cls}">${j.state}${j.speed_h?(' · '+j.speed_h):''}${j.error?(' · '+j.error):''}</div>
     ${(j.state==='downloading'||j.state==='muxing')?`<div class="bar"><i style="width:${j.progress_pct}%"></i></div>`:''}
     ${j.state==='needs_review'?`<div class="mono">${j.candidate_path} · ${j.candidate_seconds}s · ${j.candidate_width}x${j.candidate_height}</div>
@@ -2567,26 +2259,21 @@ def _public_dry_candidate(c: dict) -> dict:
             "overlap": c.get("overlap", 0),
             "size": c.get("size", 0),
             "size_h": human(c["size"]) if c.get("size") else "unknown",
-            "audio_lang": c.get("audio_lang", ""),
-            "audio_format": {
-                "format_id": c["audio_format"].get("format_id", ""),
-                "fallback_format_ids": c["audio_format"].get("fallback_format_ids", []),
-                "acodec": c["audio_format"].get("acodec", ""),
-                "lang": c["audio_format"].get("lang", ""),
-                "iso3": c["audio_format"].get("iso3", ""),
-            },
-        }
-    if c.get("source") in ("torrentio", "eztv"):
-        return {
-            "source": c.get("source"),
-            "quality": c.get("quality", ""),
-            "size": c.get("size", 0),
-            "size_h": human(c["size"]) if c.get("size") else "unknown",
-            "seeds": c.get("seeds", 0),
-            "peers": c.get("peers", 0),
-            "title": c.get("title", ""),
-            "episode": c.get("episode", 0),
-            "pack": bool(c.get("pack")),
+            "audio_tracks": [
+                {
+                    "index": t["index"],
+                    "lang": t["lang"],
+                    "iso3": t["iso3"],
+                    "label": t["label"],
+                    "original": t["original"],
+                    "format_id": t["format_id"],
+                    "fallback_format_ids": t.get("fallback_format_ids", []),
+                    "protocol": t.get("protocol", ""),
+                    "acodec": t["acodec"],
+                    "abr": t["abr"],
+                }
+                for t in (c.get("audio_tracks") or [])
+            ],
         }
     return (
             {k: c[k] for k in ("quality", "size", "seeds", "peers", "title", "year")}
@@ -2640,7 +2327,6 @@ class Handler(BaseHTTPRequestHandler):
                 "ffmpeg": bool(FFMPEG),
                 "ytdlp": bool(YTDLP),
                 "yt_fallback": bool(CFG.get("yt_fallback", True)),
-                "tv": bool(CFG.get("tv_enabled", True)),
                 "tmdb_key": bool(CFG.get("tmdb_key")),
             })
         if u.path == "/queue":
@@ -2650,33 +2336,6 @@ class Handler(BaseHTTPRequestHandler):
                 tmdb = int((q.get("tmdb") or [""])[0])
             except ValueError:
                 return self._json({"error": "tmdb required"}, 400)
-            if (q.get("type") or [""])[0] == "tv":
-                try:
-                    season = int((q.get("s") or [""])[0])
-                except ValueError:
-                    return self._json({"error": "s required for a season"}, 400)
-                try:
-                    meta = tv_meta(tmdb)
-                except Exception as e:
-                    return self._json({"error": str(e)}, 502)
-                plan = plan_season(meta, season)
-                avail = max(0, free_bytes(Path(CFG["staging_root"])) - reserved_bytes())
-                return self._json({
-                    "tmdb": tmdb, "type": "tv", "title": meta["title"],
-                    "original_language": meta["original_language"],
-                    "season": season, "imdb": meta["imdb"],
-                    "ok": plan["ok"],
-                    "route": plan.get("route", ""),
-                    "rejected": "" if plan["ok"] else plan.get("reason", ""),
-                    "episodes": plan.get("episodes", []),
-                    "total": plan.get("total", 0),
-                    "total_h": human(plan.get("total", 0)),
-                    "free": human(avail),
-                    "candidates": (
-                        [_public_dry_candidate(plan["magnet"])] if plan.get("magnet")
-                        else [_public_dry_candidate(plan["picks"][e]) for e in sorted(plan.get("picks") or {})]
-                    ),
-                })
             yt_url = ((q.get("yt") or [""])[0]).strip()
             try:
                 meta, cands, why = resolve(tmdb, yt_url=yt_url)
@@ -2767,9 +2426,6 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._json({"error": "tmdb required"}, 400)
         force = (q.get("force") or [""])[0] in ("1", "true", "yes")
-        if (q.get("type") or [""])[0] == "tv":
-            return self._grab_season(q, tmdb, force)
-
         yt_url = ((q.get("yt") or [""])[0]).strip()
 
         if not force:
@@ -2826,13 +2482,12 @@ class Handler(BaseHTTPRequestHandler):
             job["state"] = "failed"
             job["error"] = f"low disk: {human(avail)} available ({human(reserved_bytes())} queued), need {human(need)}"
             save_jobs()
-            disk_review(f"film {tmdb} {meta['title']}: need {human(need)}, free {human(avail)}")
             return self._json(public(job), 507)
 
         staging = Path(CFG["staging_root"])
         staging.mkdir(parents=True, exist_ok=True)
 
-        # YouTube single-audio acquisition branch (Phase 2B)
+        # YouTube multi-audio acquisition branch (Phase 2B)
         if pick.get("source") == "youtube":
             job.update(
                 source="youtube",
@@ -2840,8 +2495,17 @@ class Handler(BaseHTTPRequestHandler):
                 quality=pick["quality"],
                 size=pick["size"],
                 hash=pick["hash"],
-                audio_lang=pick.get("audio_lang", ""),
                 dir=safe_name(f"yt_{tmdb}_{job['id']}"),
+                audio_tracks=[
+                    {
+                        "index": t["index"],
+                        "lang": t["lang"],
+                        "iso3": t["iso3"],
+                        "label": t["label"],
+                        "original": t["original"],
+                    }
+                    for t in pick["audio_tracks"]
+                ],
                 state="downloading",
             )
             save_jobs()
@@ -2895,98 +2559,6 @@ class Handler(BaseHTTPRequestHandler):
         job["state"] = "handed_off"
         save_jobs()
         log(f"magnet ready: {pick['title']} [{pick['quality']}]")
-        return self._json(public(job), 202)
-
-    def _grab_season(self, q, tmdb: int, force: bool) -> None:
-        if not CFG.get("tv_enabled", True):
-            return self._json({"error": "tv is disabled in grab.json"}, 400)
-        try:
-            season = int((q.get("s") or [""])[0])
-        except ValueError:
-            return self._json({"error": "s required for a season"}, 400)
-
-        if not force:
-            existing_job = find_active_job(tmdb)
-            if existing_job and existing_job.get("season") == season:
-                return self._json(
-                    {"error": f"season already in queue ({existing_job['state']})", "job": public(existing_job)},
-                    409,
-                )
-            have = season_dir_for(tmdb, season)
-            if have and any(have.iterdir()):
-                return self._json({"error": f"season already in library: {have}"}, 409)
-
-        job = new_job(tmdb)
-        job.update(kind="season", season=season, source="season")
-        with JOBS_LOCK:
-            JOBS[job["id"]] = job
-        save_jobs()
-
-        try:
-            meta = tv_meta(tmdb)
-        except Exception as e:
-            job["state"] = "failed"
-            job["permanent"] = True
-            job["error"] = f"tmdb: {e}"
-            save_jobs()
-            return self._json(public(job), 502)
-
-        job.update(
-            imdb_id=meta["imdb"],
-            title=meta["title"],
-            original_title=meta["original_title"],
-            original_language=meta["original_language"],
-            alternative_titles=meta["alternatives"],
-            year=meta["year"],
-            runtime=meta["runtime"],
-            poster_path=meta["poster"],
-        )
-
-        job["state"] = "preflight"
-        save_jobs()
-        plan = plan_season(meta, season)
-        if not plan["ok"]:
-            job["state"] = "failed"
-            job["permanent"] = True
-            job["error"] = plan["reason"]
-            save_jobs()
-            log(f"season refused {meta['title']} S{season:02d}: {plan['reason']}")
-            return self._json(public(job), 404)
-
-        total = int(plan.get("total") or 0)
-        need = int(total * 1.5) + int(CFG["min_free_gb"]) * (1024 ** 3)
-        raw_free = free_bytes(Path(CFG["staging_root"]))
-        avail = max(0, raw_free - reserved_bytes()) if raw_free else 0
-        if raw_free and avail < need:
-            job["state"] = "failed"
-            job["error"] = (f"low disk: season is {human(total)}, need {human(need)}, "
-                            f"free {human(avail)}")
-            save_jobs()
-            disk_review(f"season {tmdb} {meta['title']} S{season:02d}: "
-                        f"pack {human(total)}, need {human(need)}, free {human(avail)}")
-            log(f"season refused for disk {meta['title']} S{season:02d}: "
-                f"need {human(need)}, free {human(avail)}")
-            return self._json(public(job), 507)
-
-        best = (plan.get("magnet") or {}).get("quality") or \
-               max((p["quality"] for p in (plan.get("picks") or {}).values()),
-                   key=lambda q: QUALITY_RANK.get(q, 0), default="")
-        job.update(
-            episodes=plan["episodes"],
-            episode_runtimes={str(k): v for k, v in (plan.get("titles") and {}) or {}},
-            route=plan["route"],
-            quality=best,
-            size=total,
-            dir=safe_name(f"season_{tmdb}_{season:02d}_{job['id']}"),
-            magnet_file=str(Path(CFG["staging_root"]) / (safe_name(f"season_{tmdb}_{season:02d}") + ".magnet.txt")),
-        )
-        # per-episode runtimes drive the verification window
-        job["episode_runtimes"] = {
-            str(e["episode"]): (e["runtime"] or meta["runtime"] or 0)
-            for e in season_meta(tmdb, season)
-        }
-        save_jobs()
-        threading.Thread(target=run_season_job, args=(job, plan), daemon=True).start()
         return self._json(public(job), 202)
 
 
@@ -3064,10 +2636,6 @@ def load_config(path: str) -> dict:
         cfg["yt_min_unknown_secs"] = max(1, int(cfg.get("yt_min_unknown_secs") or 90))
     except (TypeError, ValueError):
         cfg["yt_min_unknown_secs"] = 90
-    try:
-        cfg["season_download_timeout_sec"] = max(600, int(cfg.get("season_download_timeout_sec") or 21600))
-    except (TypeError, ValueError):
-        cfg["season_download_timeout_sec"] = 21600
     return cfg
 
 
@@ -3107,8 +2675,6 @@ def main() -> None:
     else:
         log(f"ffprobe {FFPROBE}")
     log(f"yt-dlp {YTDLP or 'not found'} (yt_fallback={CFG.get('yt_fallback', True)})")
-    log(f"tv {'enabled' if CFG.get('tv_enabled', True) else 'DISABLED'}, "
-        f"season timeout {CFG['season_download_timeout_sec']}s")
     log(f"runtime tolerance -{CFG['verify_runtime_tolerance_min']}/+{CFG['verify_runtime_long_tolerance_min']} min, "
         f"size tolerance ±{CFG['verify_size_tolerance_pct']}%, "
         f"verify_audio_language={CFG['verify_audio_language']}, "

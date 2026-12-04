@@ -166,16 +166,6 @@
     margin-top: -3.5px;
 }
 
-/* a finger covers the bar, so hover styling has to hold during the drag itself */
-.pl-seekwrap.is-scrub {
-    cursor: grabbing;
-}
-
-.pl-seekwrap.is-scrub .pl-rail {
-    height: 7px;
-    margin-top: -3.5px;
-}
-
 .pl-buf, .pl-hover, .pl-played {
     position: absolute;
     left: 0;
@@ -212,7 +202,7 @@
     pointer-events: none;
 }
 
-.pl-seekwrap:hover .pl-knob, .pl-seekwrap:focus-within .pl-knob, .pl-seekwrap.is-scrub .pl-knob {
+.pl-seekwrap:hover .pl-knob, .pl-seekwrap:focus-within .pl-knob {
     transform: scale(1);
 }
 

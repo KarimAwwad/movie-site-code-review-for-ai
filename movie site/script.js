@@ -7,8 +7,6 @@
 //    1. the local library daemon (8788) - your own file, nothing can break it
 //    2. nothing there? the grab daemon is asked for a copy straight away, behind a loading state
 //    3. the buttons (providers, rescan) only appear if the fetch fails
-//  A series episode (watch.html?id=<show>&s=<season>&e=<episode>) stops after step 1: seasons are fetched
-//  as a whole and the site does not drive that yet, so it says so instead of fetching a film.
 // =====================================================================
 
 // --- SUPABASE BACKEND SYSTEM ---
@@ -184,16 +182,11 @@ async function tmdb(url) {
 }
 
 // --- "CAM" BADGE: which titles are cinema-only right now? ---
-// Two sources, in this order of trust:
-//   1. the library's /cam.json - a FACT. It lists exactly the titles whose only copies on this machine are [CAM] files.
-//   2. TMDB's release dates - an ESTIMATE, used for titles the library has never seen:
-//        theatrical = released in cinemas in the last 45 days
-//        home       = got a digital/physical release in that same window
-//      "Cinema-only" = theatrical but not yet home.
+// TMDB has no video-quality field, so this is an ESTIMATE built from its release dates:
+//   theatrical = released in cinemas in the last 45 days
+//   home       = got a digital/physical release in that same window
+// "Cinema-only" = theatrical but not yet home. Those are the titles where only cinema-recorded copies are likely to exist.
 // Everything else gets no badge, because we do not know its quality.
-let camLibraryIds = new Set();          // tmdb ids whose ONLY library copies are CAM
-let camLibraryAt = 0;                   // when that list was last read
-let camLibraryPromise = null;
 let cinemaSets = {theatrical: new Set(), home: new Set()};
 let cinemaPromise = null;
 
@@ -243,59 +236,6 @@ function loadCinemaSets() {
 // media_type check: a TV show's id can equal a movie's id, and TV has no cinema release types.
 function isCinemaOnly(movie) {
     return movie.media_type !== 'tv' && cinemaSets.theatrical.has(movie.id) && !cinemaSets.home.has(movie.id);
-}
-
-// The library's own answer: the titles it holds nothing better than a [CAM] file of. A digital copy that arrives
-// later removes the badge by itself, because cam.json only ever lists titles whose every copy is a CAM.
-// Read at most once every two minutes, and never twice at the same time.
-async function loadCamLibrary(force = false) {
-    if (!force && Date.now() - camLibraryAt < 120000) return camLibraryIds;
-    if (camLibraryPromise) return camLibraryPromise;
-    camLibraryPromise = (async () => {
-        try {
-            const r = await fetch(`${LIBRARY_API}/cam.json`);
-            if (r.ok) {
-                const data = await r.json();
-                camLibraryIds = new Set((data?.titles || []).map(t => Number(t.tmdb)).filter(Boolean));
-                camLibraryAt = Date.now();
-                refreshCamBadges();
-            }
-        } catch (err) { /* library offline: the estimate still badges brand-new releases */
-        } finally {
-            camLibraryPromise = null;
-        }
-        return camLibraryIds;
-    })();
-    return camLibraryPromise;
-}
-
-// A library fact beats the estimate. A title the library holds digitally is never badged, because cam.json only
-// lists titles where every copy is a CAM.
-function isCamTitle(movie) {
-    if (!movie || movie.media_type === 'tv') return false;
-    return camLibraryIds.has(Number(movie.id)) || isCinemaOnly(movie);
-}
-
-// The badge element for a card, or null. It carries its own id, so a later library read can hide it in place:
-// no re-render, no extra TMDB request.
-function camBadge(movie) {
-    if (!isCamTitle(movie)) return null;
-    const tag = document.createElement('span');
-    tag.className = 'meta-tag cam-tag';
-    tag.dataset.camId = String(movie.id);
-    tag.textContent = 'CAM';
-    tag.title = 'Only a cinema recording is available';
-    return tag;
-}
-
-// Re-paints every badge already on screen after a fresh library read.
-function refreshCamBadges() {
-    document.querySelectorAll('.cam-tag[data-cam-id]').forEach(tag => {
-        const id = Number(tag.dataset.camId);
-        tag.hidden = !(camLibraryIds.has(id) || (cinemaSets.theatrical.has(id) && !cinemaSets.home.has(id)));
-    });
-    const camEl = document.getElementById('hero-quality');
-    if (camEl && heroMovie) camEl.style.display = isCamTitle(heroMovie) ? '' : 'none';
 }
 
 // Gives up on the featured banner (error or nothing to show): hides it and removes its loading ghost.
@@ -762,12 +702,10 @@ async function loadProgress(uid) {
 }
 
 // History cards are drawn as soon as the history loads, which may be before the cinema lists arrive.
-// The library's CAM list is read at the same time, so a card can be badged from a fact rather than a guess.
 if (['home', 'category', 'search', 'dashboard'].includes(PAGE)) {
     loadCinemaSets().then(() => {
         if (historyList.length) renderHistory();
     });
-    loadCamLibrary();
 }
 
 function renderHistory() {
@@ -1519,19 +1457,17 @@ async function applyFilters() {
 
     try {
         if (activeFilters.network && activeFilters.region) await loadProviderList(activeFilters.region);   // need the region's service list to build the query
-        const [data] = await Promise.all([tmdb(buildDiscoverUrl()), loadCinemaSets(), loadCamLibrary()]);
+        const [data] = await Promise.all([tmdb(buildDiscoverUrl()), loadCinemaSets()]);
         if (token !== renderToken) return;   // a newer request was started meanwhile, drop this response
         const type = activeFilters.type, cam = activeFilters.quality === 'cam';
         // The CAM filter asks TMDB for "in cinemas recently"; titles that already got a home release are removed here.
-        // A title the library says it holds only as a CAM is kept even if TMDB has since listed a home release for it,
-        // because the library is what you actually have.
         const prepare = list => {
             // TMDB already filtered by the Country filter, so we can truthfully tag each card with that country
             const out = list.map(m => ({
                 ...m,
                 media_type: type, ...(activeFilters.country && !m.origin_country ? {origin_country: [activeFilters.country]} : {})
             }));
-            return cam ? out.filter(m => camLibraryIds.has(Number(m.id)) || !cinemaSets.home.has(m.id)) : out;
+            return cam ? out.filter(m => !cinemaSets.home.has(m.id)) : out;
         };
         const results = prepare(data.results);
         showResults(results);
@@ -2023,7 +1959,7 @@ async function initSearch() {
         // card says SERIES and opens the series page, a movie card opens the player.
         const only = list => list.filter(m => (m.media_type === 'movie' || m.media_type === 'tv') && m.poster_path)
             .map(m => m.media_type === 'tv' ? slimTv(m) : {...m, media_type: 'movie'});
-        const [data] = await Promise.all([tmdb(`https://api.themoviedb.org/3/search/multi?api_key=${API_KEY}&query=${encodeURIComponent(query)}`), loadCinemaSets(), loadCamLibrary()]);
+        const [data] = await Promise.all([tmdb(`https://api.themoviedb.org/3/search/multi?api_key=${API_KEY}&query=${encodeURIComponent(query)}`), loadCinemaSets()]);
         const first = only(data.results);
         if (first.length === 0) showGridMessage('Nothing answered the summoning.');
         else {
@@ -2243,7 +2179,12 @@ function createMovieCard(movie, opts = {}) {
     card.className = 'movie-card';
     card.addEventListener('click', () => playMovie(movie));
 
-    const cam = camBadge(movie);   // null unless there is a real reason to show it
+    let cam = null;   // no quality badge unless we have a reason to show one
+    if (isCinemaOnly(movie)) {
+        cam = document.createElement('span');
+        cam.className = 'meta-tag cam-tag';
+        cam.textContent = 'CAM';
+    }
 
     const rate = document.createElement('span');
     rate.className = 'meta-tag rating-tag';
@@ -2605,7 +2546,7 @@ function setHeroBanner(movie, opts = {}) {
 
     document.getElementById('hero-overview').innerText = movie.overview || '';
     const camEl = document.getElementById('hero-quality');
-    if (camEl) camEl.style.display = isCamTitle(movie) ? '' : 'none';
+    if (camEl) camEl.style.display = isCinemaOnly(movie) ? '' : 'none';
 
     const poster = document.getElementById('hero-poster');
     poster.style.display = movie.poster_path ? '' : 'none';
@@ -3073,10 +3014,7 @@ async function openDetails(movie) {
 
 // --- PLAYER LOGIC ---
 // Pressing play anywhere takes you to that movie's own page (watch.html?id=...), where the player lives.
-// A series goes to its own page instead, and an episode goes to the watch page WITH its season and episode:
-//   watch.html?id=<show>&s=<season>&e=<episode>
 const watchUrl = id => pageUrl('watch') + '?id=' + id;
-const episodeUrl = (id, s, e) => pageUrl('watch') + '?id=' + id + '&s=' + s + '&e=' + e;
 const personUrl = id => pageUrl('person') + '?id=' + id;
 const seriesUrl = (id, s, e) => pageUrl('series') + '?id=' + id + (s ? `&s=${s}${e ? `&e=${e}` : ''}` : '');
 
@@ -3233,30 +3171,18 @@ function initPlayer(m) {
         bindStallGuard();
         stallBound = true;
     }
-    // An episode (season set on the movie object) takes the TV path: the library is asked, then we stop and say so.
-    // A movie takes the normal path, which fetches itself when the library has nothing.
-    if (m.season) return tvResolve();
     resolveStreams();
 }
 
 // --- the library (8788) ---
 // One entry per file that exists on this machine for this title. The library also hands out its sidecar
 // subtitles as WebVTT, already converted, so nothing here has to parse SRT.
-// An episode asks the library's TV branch instead, with type=tv and the season/episode it wants, and the same
-// type=tv has to ride on the file and stream URLs because that is what tells the library to use its SHOWS store.
 async function librarySources(id) {
     try {
-        const qs = new URLSearchParams({tmdb: String(id)});
-        if (playerMovie?.season) {
-            qs.set('type', 'tv');
-            qs.set('s', String(playerMovie.season));
-            qs.set('e', String(playerMovie.episode));
-        }
-        const r = await fetch(`${LIBRARY_API}/index.json?${qs}`);
+        const r = await fetch(`${LIBRARY_API}/index.json?tmdb=${encodeURIComponent(id)}`);
         if (!r.ok) return [];
         const data = await r.json();
         const files = Array.isArray(data?.files) ? data.files : [];
-        const tvQs = playerMovie?.season ? '?type=tv' : '';
         return files.map(f => {
             const direct = f.kind === 'mp4';
             return {
@@ -3265,11 +3191,10 @@ async function librarySources(id) {
                 local: true,
                 kind: direct ? 'mp4' : 'hls',
                 // a browser-safe file is streamed as it is; anything else is remuxed by the library into fMP4 HLS
-                url: `${LIBRARY_API}${direct ? '/file/' : '/stream/'}${id}/${f.index}${tvQs}`,
+                url: `${LIBRARY_API}${direct ? '/file/' : '/stream/'}${id}/${f.index}`,
                 seconds: f.seconds || 0,
                 subtitles: (f.subtitles || []).map(s => ({label: s.label, lang: s.lang, url: s.url})),
-                // cam comes from the library itself, so the server menu can mark the row you should skip
-                meta: {height: f.height || null, tags: [], cam: !!f.cam},
+                meta: {height: f.height || null, tags: [], cam: false},
             };
         });
     } catch (err) {
@@ -3564,35 +3489,6 @@ async function rescanLibrary() {
 // Asks the relay for sources. Only when the fetch failed, or when the viewer asks for it.
 async function searchProviders() {
     resolveStreams(0, 'providers');
-}
-
-// An episode. Seasons are fetched as a whole, so there is nothing sensible to grab from here yet: ask the
-// library, play it if it is there, and otherwise say so plainly instead of letting the movie path run and
-// resolve the show's id as a film.
-async function tvResolve() {
-    if (!playerMovie) return;
-    const local = await librarySources(playerMovie.id);
-    if (local.length) {
-        streamSources = local;
-        sourceIndex = 0;
-        resolvedAt = Date.now();
-        hideMiss();
-        fillSourceMenu();
-        playSource(0);
-        return;
-    }
-    const where = `S${String(playerMovie.season).padStart(2, '0')}E${String(playerMovie.episode).padStart(2, '0')}`;
-    missPaint({
-        kicker: `${playerMovie.title || 'This series'} · ${where}`,
-        line: 'Not on your drive yet.',
-        sub: 'Series are fetched a whole season at a time, so there is nothing to grab from a single episode. '
-            + 'Movies fetch themselves here; seasons will too once the season gate is switched on.',
-        bar: false,
-        timer: false,
-        spinner: false,
-        done: true,
-        buttons: [['Rescan library', false, rescanLibrary]],
-    });
 }
 
 // Guarded by a session id, time-limited, and keeps polling /more for slower providers.
@@ -4080,7 +3976,7 @@ async function restoreProgress() {
         .maybeSingle();
 
     if (!data || !data.seconds) return;
-
+    
     const v = vid();
     if (!v) return;
     v.currentTime = data.seconds;
@@ -4318,7 +4214,7 @@ window.ruinPlayer = {
     getOffsetSec: () => 0
 };
 
-// --- THE WATCH PAGE (watch.html?id=603, or watch.html?id=76669&s=2&e=5 for an episode) ---
+// --- THE WATCH PAGE (watch.html?id=603) ---
 // "Back" returns to the page you came from (with its filters, because they live in that page's address).
 // If you opened the link fresh (a bookmark, a message), there is nothing to go back to, so it goes home.
 function goBack(event) {
@@ -4350,19 +4246,11 @@ function watchFail(text) {
 }
 
 async function initWatch() {
-    const q = new URLSearchParams(location.search);
-    const idText = q.get('id') || '';
+    const idText = new URLSearchParams(location.search).get('id') || '';
     if (!/^\d{1,9}$/.test(idText)) return watchFail('That link does not point to a movie.');
     const id = Number(idText);
     if (isBlocked({id})) return watchFail('This title is no longer available.');
     SK.fill('similar-row', 8);
-
-    // An address carrying a season and an episode is a series episode, not a film. A show can share its id with a
-    // movie, so the presence of s/e is what tells them apart: nothing else has to guess.
-    const seasonNo = Number(q.get('s')), episodeNo = Number(q.get('e'));
-    if (Number.isInteger(seasonNo) && seasonNo >= 0 && Number.isInteger(episodeNo) && episodeNo > 0) {
-        return initWatchEpisode(id, seasonNo, episodeNo);
-    }
 
     let d;
     try {
@@ -4380,8 +4268,6 @@ async function initWatch() {
     initPlayer({...currentMovie, runtime: d.runtime || 0, imdb_id: d.imdb_id || null});
     refreshSavedUI();
     recordWatchOnce();
-    // If only a cinema recording exists, ask the grab daemon for a digital copy in the background.
-    loadCamLibrary().then(() => maybeRequestUpgrade(currentMovie));
 
     // blurred backdrop behind the whole page
     if (d.backdrop_path) document.getElementById('watch-backdrop').style.backgroundImage = `url(https://image.tmdb.org/t/p/w1280${d.backdrop_path})`;
@@ -4450,113 +4336,6 @@ async function initWatch() {
         const seen = new Set([id]);
         list = list.filter(m => m.poster_path && !isBlocked(m) && !seen.has(m.id) && seen.add(m.id)).slice(0, 16);
         if (list.length) renderRow(list.map(m => ({...m, media_type: 'movie'})), 'similar-row');
-        else document.getElementById('watch-similar-box').hidden = true;
-    } catch (err) {
-        console.error(err);
-        rowMessage('similar-row', 'The void refused to answer.');
-    }
-}
-
-// Opening a CAM title asks the grab daemon for a digital replacement, once per session. The 12 h sweep would get
-// there eventually, but the person is looking at it right now.
-const upgradeAsked = new Set();
-
-function maybeRequestUpgrade(movie) {
-    if (!movie || !isCamTitle(movie) || upgradeAsked.has(movie.id)) return;
-    upgradeAsked.add(movie.id);
-    fetch(`${GRAB_API}/upgrade?tmdb=${movie.id}`, {method: 'POST', keepalive: true})
-        .then(r => r.ok ? r.json() : null)
-        .then(res => {
-            if (res?.upgrading) showToast('A better copy is being fetched in the background.');
-        })
-        .catch(() => { /* grab daemon offline */ });
-}
-
-// An episode of a series. Same page, same player, but the details come from the show and the episode, the
-// history entry remembers which episode it was, and the player takes the TV path (see tvResolve).
-async function initWatchEpisode(id, seasonNo, episodeNo) {
-    let show, ep;
-    try {
-        [show, ep] = await Promise.all([
-            tmdb(`https://api.themoviedb.org/3/tv/${id}?api_key=${API_KEY}`),
-            tmdb(`https://api.themoviedb.org/3/tv/${id}/season/${seasonNo}/episode/${episodeNo}?api_key=${API_KEY}&append_to_response=credits`)
-        ]);
-    } catch (err) {
-        console.error(err);
-        return watchFail('The void could not find that episode, or could not be reached. Try again in a moment.');
-    }
-
-    const showName = show.name || 'Series';
-    const epName = ep.name || `Episode ${episodeNo}`;
-    const mark = `S${String(seasonNo).padStart(2, '0')}E${String(episodeNo).padStart(2, '0')}`;
-    document.title = `${showName} · ${mark} | RUIN.TO`;
-    currentMovie = {...slimTv({...show, id}), ep: {s: seasonNo, e: episodeNo}};
-    document.querySelector('.watch-frame')?.classList.remove('sk');
-    initPlayer({...currentMovie, season: seasonNo, episode: episodeNo, runtime: ep.runtime || 0});
-    refreshSavedUI();
-    recordWatchOnce();
-
-    if (show.backdrop_path) document.getElementById('watch-backdrop').style.backgroundImage = `url(https://image.tmdb.org/t/p/w1280${show.backdrop_path})`;
-
-    // the episode name leads, the series name is right above it as a link back to the season list
-    const facts = [mark, ep.runtime ? `${ep.runtime} min` : '', ep.air_date ? prettyDate(ep.air_date) : ''].filter(Boolean).join('  •  ');
-    const info = document.getElementById('watch-info');
-    const body = mk('div', 'watch-body');
-    const series = mk('a', 'watch-tagline', showName);
-    series.href = seriesUrl(id, seasonNo, episodeNo);
-    body.append(series, mk('h1', 'watch-title', epName), mk('p', 'details-facts', facts));
-    const chips = mk('div', 'hero-genres');
-    chips.replaceChildren(...(show.genres || []).slice(0, 5).map(g => mk('span', 'chip', g.name)));
-    decorateChips(chips, kindBits(id));
-    body.append(chips, mk('p', 'details-overview', ep.overview || show.overview || 'No description yet.'));
-
-    const grid = mk('div', 'watch-facts');
-    const fact = (label, value) => {
-        if (value) grid.append(mk('span', 'wf-label', label), mk('span', 'wf-value', value));
-    };
-    fact('Series', showName);
-    fact('Season', String(seasonNo));
-    fact('Episode', String(episodeNo));
-    fact('Aired', ep.air_date ? prettyDate(ep.air_date) : '');
-    fact('Network', (show.networks || []).slice(0, 2).map(n => n.name).join(', '));
-    fact('Rating', show.vote_average ? `★ ${show.vote_average.toFixed(1)} (${fmtCount(show.vote_count || 0)} votes)` : '');
-
-    const kids = [];
-    const art = ep.still_path || show.poster_path;
-    if (art) {
-        const img = mk('img', 'watch-poster');
-        img.src = 'https://image.tmdb.org/t/p/w500' + art;
-        img.alt = epName;
-        kids.push(img);
-    }
-    info.classList.toggle('no-poster', !kids.length);
-    info.replaceChildren(...kids, body, ...(grid.children.length ? [grid] : []));
-
-    const cast = (ep.credits?.cast || []).slice(0, 14);
-    if (cast.length) {
-        document.getElementById('watch-cast').replaceChildren(...cast.map(c => {
-            const card = mk('a', 'cast-card');
-            card.href = personUrl(c.id);
-            const photo = mk('div', 'cast-photo');
-            if (c.profile_path) {
-                const img = mk('img');
-                img.src = 'https://image.tmdb.org/t/p/w185' + c.profile_path;
-                img.alt = '';
-                img.loading = 'lazy';
-                photo.appendChild(img);
-            } else photo.textContent = (c.name || '?').charAt(0);
-            card.append(photo, mk('b', '', c.name), mk('span', '', c.character || ''));
-            return card;
-        }));
-        document.getElementById('watch-cast-box').hidden = false;
-    }
-
-    // other shows, not other episodes: the series page owns the episode list
-    try {
-        const list = (await tmdb(`https://api.themoviedb.org/3/tv/${id}/similar?api_key=${API_KEY}`)).results;
-        const seen = new Set([id]);
-        const clean = list.filter(m => m.poster_path && !seen.has(m.id) && seen.add(m.id)).slice(0, 16).map(slimTv);
-        if (clean.length) renderRow(clean, 'similar-row');
         else document.getElementById('watch-similar-box').hidden = true;
     } catch (err) {
         console.error(err);
@@ -5040,7 +4819,7 @@ async function checkDiscordStatus(force = false) {
     try {
         const cached = JSON.parse(sessionStorage.getItem('ruin.discord') || 'null');
         if (!force && cached && Date.now() - cached.t < 60 * 1000) return show(cached.alive, cached.online);
-        } catch (e) { /* no storage: just ask again */ }
+    } catch (e) { /* no storage: just ask again */ }
     try {
         const res = await fetch(`https://discord.com/api/v10/invites/${encodeURIComponent(code)}?with_counts=true`);
         let alive = null, online = 0;
@@ -5092,8 +4871,9 @@ function boot() {
 }
 
 // --- THE SERIES PAGE (series.html?id=76669&s=2&e=5) ---
-// Details, seasons, and an episode picker. The picker chooses WHICH episode; Play then hands off to the watch page
-// with the season and episode in the address, where the player lives.
+// Details, seasons, and an episode picker. The picker only chooses WHICH episode; it does not start any stream. When the
+// streaming side is ready it can listen for the "ruin:episode" event (or read window.ruinEpisode), which carry
+// { tmdb, type: 'tv', season, episode, title, runtime }.
 let seriesData = null, seriesSeasons = [], seriesSeasonNo = 1, seriesEpisodeNo = 1, seriesEpisodes = [];
 let seriesChosen = false, seriesRecorded = false, seriesSaveTimer = 0;
 
@@ -5210,7 +4990,8 @@ function selectEpisode(episodeNo, userPicked) {
         q.set('e', episodeNo);
         try {
             history.replaceState(null, '', `${location.pathname}?${q}`);          // a refresh or a shared link keeps the chosen episode
-        } catch (e) { /* some browsers refuse; harmless */ }
+        } catch (e) { /* some browsers refuse; harmless */
+        }
     }
 
     const still = stillUrl(ep.still_path, 'w780') || (seriesData.backdrop_path ? `https://image.tmdb.org/t/p/w780${seriesData.backdrop_path}` : '');
@@ -5303,10 +5084,7 @@ async function initSeries() {
         document.getElementById('series-episodes-box').hidden = false;
         document.getElementById('series-prev').onclick = () => stepEpisode(-1);
         document.getElementById('series-next').onclick = () => stepEpisode(1);
-        // Play hands off to the watch page with the chosen episode in the address. The player lives there, not here.
-        document.getElementById('series-play').onclick = () => {
-            location.href = episodeUrl(id, seriesSeasonNo, seriesEpisodeNo);
-        };
+        document.getElementById('series-play').onclick = () => showToast('Episode playback is not available yet.');
         // No season in the address: pick up where the history says you were (it can take a moment to load; never wait long).
         let histEp = null;
         if (!q.has('s')) {
@@ -5314,7 +5092,7 @@ async function initSeries() {
             histEp = historyList.find(m => isSeries(m) && m.id === id)?.ep || null;
         }
         const wantS = q.has('s') ? Number(q.get('s')) : (histEp ? histEp.s : NaN);        // Number(null) would be 0 (the Specials)
-        const wantE = q.has('e') ? Number(q.get('e')) : (histEp ? Number(q.get('e')) : NaN);
+        const wantE = q.has('e') ? Number(q.get('e')) : (histEp ? histEp.e : NaN);
         const first = seriesSeasons.find(s => s.season_number === wantS) || seriesSeasons.find(s => s.season_number > 0) || seriesSeasons[0];
         await selectSeason(first.season_number, Number.isInteger(wantE) && wantE > 0 ? wantE : 1);
     } else {
