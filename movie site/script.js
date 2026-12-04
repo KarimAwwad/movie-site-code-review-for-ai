@@ -184,11 +184,16 @@ async function tmdb(url) {
 }
 
 // --- "CAM" BADGE: which titles are cinema-only right now? ---
-// TMDB has no video-quality field, so this is an ESTIMATE built from its release dates:
-//   theatrical = released in cinemas in the last 45 days
-//   home       = got a digital/physical release in that same window
-// "Cinema-only" = theatrical but not yet home. Those are the titles where only cinema-recorded copies are likely to exist.
+// Two sources, in this order of trust:
+//   1. the library's /cam.json - a FACT. It lists exactly the titles whose only copies on this machine are [CAM] files.
+//   2. TMDB's release dates - an ESTIMATE, used for titles the library has never seen:
+//        theatrical = released in cinemas in the last 45 days
+//        home       = got a digital/physical release in that same window
+//      "Cinema-only" = theatrical but not yet home.
 // Everything else gets no badge, because we do not know its quality.
+let camLibraryIds = new Set();          // tmdb ids whose ONLY library copies are CAM
+let camLibraryAt = 0;                   // when that list was last read
+let camLibraryPromise = null;
 let cinemaSets = {theatrical: new Set(), home: new Set()};
 let cinemaPromise = null;
 
@@ -238,6 +243,59 @@ function loadCinemaSets() {
 // media_type check: a TV show's id can equal a movie's id, and TV has no cinema release types.
 function isCinemaOnly(movie) {
     return movie.media_type !== 'tv' && cinemaSets.theatrical.has(movie.id) && !cinemaSets.home.has(movie.id);
+}
+
+// The library's own answer: the titles it holds nothing better than a [CAM] file of. A digital copy that arrives
+// later removes the badge by itself, because cam.json only ever lists titles whose every copy is a CAM.
+// Read at most once every two minutes, and never twice at the same time.
+async function loadCamLibrary(force = false) {
+    if (!force && Date.now() - camLibraryAt < 120000) return camLibraryIds;
+    if (camLibraryPromise) return camLibraryPromise;
+    camLibraryPromise = (async () => {
+        try {
+            const r = await fetch(`${LIBRARY_API}/cam.json`);
+            if (r.ok) {
+                const data = await r.json();
+                camLibraryIds = new Set((data?.titles || []).map(t => Number(t.tmdb)).filter(Boolean));
+                camLibraryAt = Date.now();
+                refreshCamBadges();
+            }
+        } catch (err) { /* library offline: the estimate still badges brand-new releases */
+        } finally {
+            camLibraryPromise = null;
+        }
+        return camLibraryIds;
+    })();
+    return camLibraryPromise;
+}
+
+// A library fact beats the estimate. A title the library holds digitally is never badged, because cam.json only
+// lists titles where every copy is a CAM.
+function isCamTitle(movie) {
+    if (!movie || movie.media_type === 'tv') return false;
+    return camLibraryIds.has(Number(movie.id)) || isCinemaOnly(movie);
+}
+
+// The badge element for a card, or null. It carries its own id, so a later library read can hide it in place:
+// no re-render, no extra TMDB request.
+function camBadge(movie) {
+    if (!isCamTitle(movie)) return null;
+    const tag = document.createElement('span');
+    tag.className = 'meta-tag cam-tag';
+    tag.dataset.camId = String(movie.id);
+    tag.textContent = 'CAM';
+    tag.title = 'Only a cinema recording is available';
+    return tag;
+}
+
+// Re-paints every badge already on screen after a fresh library read.
+function refreshCamBadges() {
+    document.querySelectorAll('.cam-tag[data-cam-id]').forEach(tag => {
+        const id = Number(tag.dataset.camId);
+        tag.hidden = !(camLibraryIds.has(id) || (cinemaSets.theatrical.has(id) && !cinemaSets.home.has(id)));
+    });
+    const camEl = document.getElementById('hero-quality');
+    if (camEl && heroMovie) camEl.style.display = isCamTitle(heroMovie) ? '' : 'none';
 }
 
 // Gives up on the featured banner (error or nothing to show): hides it and removes its loading ghost.
@@ -704,10 +762,12 @@ async function loadProgress(uid) {
 }
 
 // History cards are drawn as soon as the history loads, which may be before the cinema lists arrive.
+// The library's CAM list is read at the same time, so a card can be badged from a fact rather than a guess.
 if (['home', 'category', 'search', 'dashboard'].includes(PAGE)) {
     loadCinemaSets().then(() => {
         if (historyList.length) renderHistory();
     });
+    loadCamLibrary();
 }
 
 function renderHistory() {
@@ -1459,17 +1519,19 @@ async function applyFilters() {
 
     try {
         if (activeFilters.network && activeFilters.region) await loadProviderList(activeFilters.region);   // need the region's service list to build the query
-        const [data] = await Promise.all([tmdb(buildDiscoverUrl()), loadCinemaSets()]);
+        const [data] = await Promise.all([tmdb(buildDiscoverUrl()), loadCinemaSets(), loadCamLibrary()]);
         if (token !== renderToken) return;   // a newer request was started meanwhile, drop this response
         const type = activeFilters.type, cam = activeFilters.quality === 'cam';
         // The CAM filter asks TMDB for "in cinemas recently"; titles that already got a home release are removed here.
+        // A title the library says it holds only as a CAM is kept even if TMDB has since listed a home release for it,
+        // because the library is what you actually have.
         const prepare = list => {
             // TMDB already filtered by the Country filter, so we can truthfully tag each card with that country
             const out = list.map(m => ({
                 ...m,
                 media_type: type, ...(activeFilters.country && !m.origin_country ? {origin_country: [activeFilters.country]} : {})
             }));
-            return cam ? out.filter(m => !cinemaSets.home.has(m.id)) : out;
+            return cam ? out.filter(m => camLibraryIds.has(Number(m.id)) || !cinemaSets.home.has(m.id)) : out;
         };
         const results = prepare(data.results);
         showResults(results);
@@ -1961,7 +2023,7 @@ async function initSearch() {
         // card says SERIES and opens the series page, a movie card opens the player.
         const only = list => list.filter(m => (m.media_type === 'movie' || m.media_type === 'tv') && m.poster_path)
             .map(m => m.media_type === 'tv' ? slimTv(m) : {...m, media_type: 'movie'});
-        const [data] = await Promise.all([tmdb(`https://api.themoviedb.org/3/search/multi?api_key=${API_KEY}&query=${encodeURIComponent(query)}`), loadCinemaSets()]);
+        const [data] = await Promise.all([tmdb(`https://api.themoviedb.org/3/search/multi?api_key=${API_KEY}&query=${encodeURIComponent(query)}`), loadCinemaSets(), loadCamLibrary()]);
         const first = only(data.results);
         if (first.length === 0) showGridMessage('Nothing answered the summoning.');
         else {
@@ -2181,12 +2243,7 @@ function createMovieCard(movie, opts = {}) {
     card.className = 'movie-card';
     card.addEventListener('click', () => playMovie(movie));
 
-    let cam = null;   // no quality badge unless we have a reason to show one
-    if (isCinemaOnly(movie)) {
-        cam = document.createElement('span');
-        cam.className = 'meta-tag cam-tag';
-        cam.textContent = 'CAM';
-    }
+    const cam = camBadge(movie);   // null unless there is a real reason to show it
 
     const rate = document.createElement('span');
     rate.className = 'meta-tag rating-tag';
@@ -2548,7 +2605,7 @@ function setHeroBanner(movie, opts = {}) {
 
     document.getElementById('hero-overview').innerText = movie.overview || '';
     const camEl = document.getElementById('hero-quality');
-    if (camEl) camEl.style.display = isCinemaOnly(movie) ? '' : 'none';
+    if (camEl) camEl.style.display = isCamTitle(movie) ? '' : 'none';
 
     const poster = document.getElementById('hero-poster');
     poster.style.display = movie.poster_path ? '' : 'none';
@@ -3211,7 +3268,8 @@ async function librarySources(id) {
                 url: `${LIBRARY_API}${direct ? '/file/' : '/stream/'}${id}/${f.index}${tvQs}`,
                 seconds: f.seconds || 0,
                 subtitles: (f.subtitles || []).map(s => ({label: s.label, lang: s.lang, url: s.url})),
-                meta: {height: f.height || null, tags: [], cam: false},
+                // cam comes from the library itself, so the server menu can mark the row you should skip
+                meta: {height: f.height || null, tags: [], cam: !!f.cam},
             };
         });
     } catch (err) {
@@ -3584,7 +3642,7 @@ async function resolveStreams(preferIndex = 0, mode = 'auto') {
         problem = err.name === 'AbortError' ? 'The resolver timed out.' : 'Resolver unreachable.';
         console.warn('resolve:', err.message || err);
     } finally {
-        clearTimeout(ctrl);
+        clearTimeout(cutoff);
         if (resolveCtrl === ctrl) resolveCtrl = null;
     }
 
@@ -4322,6 +4380,8 @@ async function initWatch() {
     initPlayer({...currentMovie, runtime: d.runtime || 0, imdb_id: d.imdb_id || null});
     refreshSavedUI();
     recordWatchOnce();
+    // If only a cinema recording exists, ask the grab daemon for a digital copy in the background.
+    loadCamLibrary().then(() => maybeRequestUpgrade(currentMovie));
 
     // blurred backdrop behind the whole page
     if (d.backdrop_path) document.getElementById('watch-backdrop').style.backgroundImage = `url(https://image.tmdb.org/t/p/w1280${d.backdrop_path})`;
@@ -4395,6 +4455,21 @@ async function initWatch() {
         console.error(err);
         rowMessage('similar-row', 'The void refused to answer.');
     }
+}
+
+// Opening a CAM title asks the grab daemon for a digital replacement, once per session. The 12 h sweep would get
+// there eventually, but the person is looking at it right now.
+const upgradeAsked = new Set();
+
+function maybeRequestUpgrade(movie) {
+    if (!movie || !isCamTitle(movie) || upgradeAsked.has(movie.id)) return;
+    upgradeAsked.add(movie.id);
+    fetch(`${GRAB_API}/upgrade?tmdb=${movie.id}`, {method: 'POST', keepalive: true})
+        .then(r => r.ok ? r.json() : null)
+        .then(res => {
+            if (res?.upgrading) showToast('A better copy is being fetched in the background.');
+        })
+        .catch(() => { /* grab daemon offline */ });
 }
 
 // An episode of a series. Same page, same player, but the details come from the show and the episode, the

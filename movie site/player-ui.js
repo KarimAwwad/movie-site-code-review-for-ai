@@ -873,12 +873,55 @@
         return false;
     }
 
+// ---- seek bar geometry, frame snapping and scrub state ---------------------------------------------------------------
+// Shared by showPreview, paintTime and the pointer wiring, so the preview pill, the frame that is shown and the time
+// that is finally committed are all derived from ONE number. Before this, the pill came from the wrap's own geometry,
+// the click was quantised through the range input's geometry, and the sprite frame came from the 10-second cue grid -
+// three different answers, which is why a hover at 38:54 landed at 38:44.
+    const SEEK_THUMB_HALF = 9;      // the range input's ::-webkit-slider-thumb is 18px wide
+    let scrub = null;               // {pointerId, t} while a drag is in progress, else null
+
+// Pointer X -> fraction of the rail. The native thumb centre travels inset by half a thumb, so matching that inset is
+// what stops clicks near either end landing a few pixels (and a few seconds) short.
+    function seekFrac(clientX) {
+        const wrap = pel('pl-seekwrap');
+        if (!wrap) return 0;
+        const r = wrap.getBoundingClientRect();
+        const usable = Math.max(1, r.width - SEEK_THUMB_HALF * 2);
+        return Math.min(1, Math.max(0, (clientX - r.left - SEEK_THUMB_HALF) / usable));
+    }
+
+// Sprite frames sit on a fixed grid (one per 10 s), so show the frame nearest the pointer and land on exactly that time.
+// Without this the picture and the timestamp disagreed by up to a whole interval and a click appeared to jump backwards.
+// With no sprite the time stays exact.
+    function snapToFrame(t) {
+        const cues = thumb.sprite?.cues;
+        const d = vid()?.duration || 0;
+        if (!cues || !cues.length) return t;
+        if (d && d - t < 5) return Math.min(t, d);          // keep the very end exact
+        let lo = 0, hi = cues.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (cues[mid].start < t) lo = mid + 1;
+            else hi = mid;
+        }
+        let best = cues[lo].start, bestGap = Math.abs(best - t);
+        const prev = cues[lo - 1];
+        if (prev && Math.abs(prev.start - t) < bestGap) best = prev.start;
+        return best;
+    }
+
+    function seekTarget(clientX) {
+        const d = vid()?.duration || 0;
+        return d ? snapToFrame(seekFrac(clientX) * d) : 0;
+    }
+
     function showPreview(clientX) {
         const v = vid(), wrap = pel('pl-seekwrap'), box = pel('pl-preview');
         if (!v?.duration || !wrap) return;
         const r = wrap.getBoundingClientRect();
-        const frac = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
-        const t = frac * v.duration;
+        const frac = seekFrac(clientX);
+        const t = snapToFrame(frac * v.duration);
         box.hidden = false;
         pel('pl-preview-time').textContent = fmtTime(t);
         pel('pl-hoverfill').style.width = (frac * 100) + '%';
@@ -2101,15 +2144,78 @@
         buildSubtitleMenu();
 
         const seek = pel('pl-seek'), wrap = pel('pl-seekwrap');
+
+        // The native range input now only supplies keyboard / assistive input. Pointer seeks are committed from the
+        // pointer fraction itself, so the time you land on is exactly the time the preview pill showed.
+        function beginScrub(e) {
+            if (!v.duration) return;
+            scrub = {pointerId: e.pointerId, t: seekTarget(e.clientX)};
+            wrap.classList.add('is-scrub');
+            try {
+                seek.setPointerCapture?.(e.pointerId);
+            } catch (err) { /* not capturable */
+            }
+            showPreview(e.clientX);
+        }
+
+        function moveScrub(e) {
+            if (!scrub) return;
+            scrub.t = seekTarget(e.clientX);
+            if (v.duration) seek.value = Math.round((scrub.t / v.duration) * 1000);
+            showPreview(e.clientX);        // pill, frame and red fill all follow the pointer
+            paintTime();
+        }
+
+        function endScrub(e) {
+            if (!scrub) return;
+            const was = scrub;
+            scrub = null;
+            wrap.classList.remove('is-scrub');
+            try {
+                seek.releasePointerCapture?.(was.pointerId);
+            } catch (err) { /* already released */
+            }
+            const x = e && typeof e.clientX === 'number' ? e.clientX : null;
+            if (e?.type !== 'pointercancel' && x !== null && v.duration) {
+                try {
+                    v.currentTime = seekTarget(x);
+                } catch (err) { /* seekable range not ready */
+                }
+            }
+            paintTime();
+        }
+
         seek.addEventListener('input', () => {
-            if (v.duration) v.currentTime = (Number(seek.value) / 1000) * v.duration;
+            if (scrub || !v.duration) return;      // a drag already drives the time itself
+            v.currentTime = (Number(seek.value) / 1000) * v.duration;
             paintTime();
         });
-        wrap.addEventListener('pointermove', e => showPreview(e.clientX));
-        wrap.addEventListener('pointerleave', hidePreview);
-        wrap.addEventListener('pointerdown', e => showPreview(e.clientX));
+        seek.addEventListener('change', () => {
+            if (!scrub) paintTime();
+        });
+
+        wrap.addEventListener('pointerdown', e => {
+            if (e.button !== undefined && e.button !== 0) return;
+            beginScrub(e);
+        });
+        wrap.addEventListener('pointermove', e => {
+            if (scrub) moveScrub(e);
+            else showPreview(e.clientX);
+        });
         wrap.addEventListener('pointerup', e => {
+            if (scrub) return endScrub(e);
+            if (v.duration) {
+                try {
+                    v.currentTime = seekTarget(e.clientX);   // a plain click or tap seeks where it landed
+                } catch (err) { /* ignore */
+                }
+            }
+            showPreview(e.clientX);
             if (e.pointerType !== 'mouse') setTimeout(hidePreview, 600);
+        });
+        wrap.addEventListener('pointercancel', e => endScrub(e));
+        wrap.addEventListener('pointerleave', () => {
+            if (!scrub) hidePreview();
         });
 
         const thumbVideo = pel('pl-thumb-video');
@@ -2122,6 +2228,17 @@
             const played = d ? (t / d) * 100 : 0;
             let buffered = 0;
             for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= t + 0.5 && v.buffered.end(i) >= t) buffered = d ? (v.buffered.end(i) / d) * 100 : 0;
+            // While a drag runs, the bars follow the finger, not the lagging playback clock.
+            // Without this the knob and the red fill snapped backwards on every timeupdate.
+            if (scrub) {
+                const sf = d ? (scrub.t / d) * 100 : 0;
+                pel('pl-played').style.width = sf + '%';
+                pel('pl-knob').style.left = sf + '%';
+                pel('pl-buf').style.width = Math.max(sf, buffered) + '%';
+                pel('pl-time').textContent = `${fmtTime(scrub.t)} / ${fmtTime(d)}`;
+                seek.setAttribute('aria-valuetext', `${fmtTime(scrub.t)} of ${fmtTime(d)}`);
+                return;
+            }
             if (document.activeElement !== seek || !seek.matches(':active')) seek.value = d ? Math.round((t / d) * 1000) : 0;
             pel('pl-played').style.width = played + '%';
             pel('pl-knob').style.left = played + '%';
